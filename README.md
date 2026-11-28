@@ -30,7 +30,7 @@ This product uses the TMDB API but is not endorsed or certified by TMDB. See the
 
 <div dir="rtl">
 
-<p>جنوتی‌وی سرور، با نام <strong>GenoMeta</strong>، سرویس اطلاعات فیلم و سریال جنوتی‌وی است که می‌توانید روی سرور خودتان اجرا کنید. این سرویس اطلاعات و امتیازهای <a href="https://www.themoviedb.org/">TMDB</a>، <a href="https://www.omdbapi.com/">OMDb</a> و <a href="https://data.imdb.com/non-commercial-datasets/">IMDb</a> را در یک فهرست یکپارچه جمع می‌کند. جنوتی‌وی برای مرور، جست‌وجو و نمایش جزئیات فیلم و سریال از این سرویس استفاده می‌کند.</p>
+<p>گنو تیوی سرور، با نام <strong>GenoMeta</strong>، سرویس اطلاعات فیلم و سریال گنو تیوی است که می‌توانید روی سرور خودتان اجرا کنید. این سرویس اطلاعات و امتیازهای <a href="https://www.themoviedb.org/">TMDB</a>، <a href="https://www.omdbapi.com/">OMDb</a> و <a href="https://data.imdb.com/non-commercial-datasets/">IMDb</a> را در یک فهرست یکپارچه جمع می‌کند. گنو تیوی برای مرور، جست‌وجو و نمایش جزئیات فیلم و سریال از این سرویس استفاده می‌کند.</p>
 
 <h3>چرا روی سرور خودتان اجرا کنید؟</h3>
 
@@ -44,7 +44,7 @@ This product uses the TMDB API but is not endorsed or certified by TMDB. See the
 
 <pre dir="ltr"><code>go build -o genometa .</code></pre>
 
-<p>PostgreSQL را راه‌اندازی کنید و داده‌هایی را که اجازهٔ استفاده از آن‌ها را دارید وارد کنید. ساختار پایگاه داده و ترتیب مهاجرت‌ها مراحل را توضیح می‌دهد. برای جست‌وجوی نمایه‌شده، Meilisearch را تنظیم کنید. اگر دریافت اطلاعات زنده از TMDB یا OMDb را فعال می‌کنید، از اطلاعات دسترسی خودتان استفاده کنید. پس از راه‌اندازی، آدرس سرور را در بخش <bdi>Title API</bdi> تنظیمات جنوتی‌وی وارد کنید.</p>
+<p>PostgreSQL را راه‌اندازی کنید و داده‌هایی را که اجازهٔ استفاده از آن‌ها را دارید وارد کنید. ساختار پایگاه داده و ترتیب مهاجرت‌ها مراحل را توضیح می‌دهد. برای جست‌وجوی نمایه‌شده، Meilisearch را تنظیم کنید. اگر دریافت اطلاعات زنده از TMDB یا OMDb را فعال می‌کنید، از اطلاعات دسترسی خودتان استفاده کنید. پس از راه‌اندازی، آدرس سرور را در بخش <bdi>Title API</bdi> تنظیمات گنو تیوی وارد کنید.</p>
 
 <h3>وضعیت انتشار پایگاه داده</h3>
 
