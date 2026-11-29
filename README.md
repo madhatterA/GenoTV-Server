@@ -1,5 +1,7 @@
 # GenoTV Server
 
+<img src="branding/official_logo.png" width="120" alt="GenoTV Server logo">
+
 [فارسی](#فارسی)
 
 GenoTV Server, also called **GenoMeta**, is the self-hosted Title API for GenoTV. It serves a unified movie and TV catalog that combines metadata and ratings from [TMDB](https://www.themoviedb.org/), [OMDb](https://www.omdbapi.com/), and [IMDb](https://data.imdb.com/non-commercial-datasets/). GenoTV uses it to browse, search, and display title details.
@@ -18,7 +20,7 @@ Build the server with Go 1.26:
 go build -o genometa .
 ```
 
-Set up PostgreSQL and import a catalog you have rights to use. See the database schema and migration order. Configure Meilisearch if you need indexed search, and supply your own upstream credentials if you enable live TMDB or OMDb lookups. Once the service is running, point GenoTV to its address under **Title API** settings.
+Set up PostgreSQL and import a catalog you have rights to use. See the [database schema and migration order](docs/SCHEMA.md). Configure Meilisearch if you need indexed search, and supply your own upstream credentials if you enable live TMDB or OMDb lookups. Once the service is running, point GenoTV to its address under **Title API** settings.
 
 ## Database availability
 
@@ -44,7 +46,7 @@ This product uses the TMDB API but is not endorsed or certified by TMDB. See the
 
 <pre dir="ltr"><code>go build -o genometa .</code></pre>
 
-<p>PostgreSQL را راه‌اندازی کنید و داده‌هایی را که اجازهٔ استفاده از آن‌ها را دارید وارد کنید. ساختار پایگاه داده و ترتیب مهاجرت‌ها مراحل را توضیح می‌دهد. برای جست‌وجوی نمایه‌شده، Meilisearch را تنظیم کنید. اگر دریافت اطلاعات زنده از TMDB یا OMDb را فعال می‌کنید، از اطلاعات دسترسی خودتان استفاده کنید. پس از راه‌اندازی، آدرس سرور را در بخش <bdi>Title API</bdi> تنظیمات گنو تیوی وارد کنید.</p>
+<p>PostgreSQL را راه‌اندازی کنید و داده‌هایی را که اجازهٔ استفاده از آن‌ها را دارید وارد کنید. <a href="docs/SCHEMA.md">ساختار پایگاه داده و ترتیب مهاجرت‌ها</a> مراحل را توضیح می‌دهد. برای جست‌وجوی نمایه‌شده، Meilisearch را تنظیم کنید. اگر دریافت اطلاعات زنده از TMDB یا OMDb را فعال می‌کنید، از اطلاعات دسترسی خودتان استفاده کنید. پس از راه‌اندازی، آدرس سرور را در بخش <bdi>Title API</bdi> تنظیمات گنو تیوی وارد کنید.</p>
 
 <h3>وضعیت انتشار پایگاه داده</h3>
 

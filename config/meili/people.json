@@ -1,0 +1,23 @@
+{
+  "searchableAttributes": ["name", "also_known_as"],
+  "displayedAttributes": [
+    "id", "tmdb_id", "name", "known_for_department",
+    "profile_path", "known_for_titles", "search_rank_score"
+  ],
+  "filterableAttributes": [
+    {
+      "attributePatterns": ["known_for_department"],
+      "features": {"facetSearch": false, "filter": {"equality": true, "comparison": false}}
+    }
+  ],
+  "sortableAttributes": ["search_rank_score"],
+  "rankingRules": [
+    "words", "typo", "proximity", "attributeRank", "sort",
+    "exactness", "wordPosition", "search_rank_score:desc"
+  ],
+  "typoTolerance": {
+    "enabled": true,
+    "minWordSizeForTypos": {"oneTypo": 5, "twoTypos": 9},
+    "disableOnNumbers": true
+  }
+}
