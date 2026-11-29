@@ -1,0 +1,52 @@
+{
+  "searchableAttributes": ["title", "original_title", "alt_titles", "director_names", "cast_names"],
+  "displayedAttributes": [
+    "id", "tmdb_id", "imdb_id", "media_type", "title", "original_title",
+    "release_year", "genres", "original_language", "poster_path",
+    "director_names", "imdb_rating", "rt_score", "meta_score",
+    "consensus_quality_score", "search_rank_score"
+  ],
+  "filterableAttributes": [
+    {
+      "attributePatterns": ["media_type", "genres", "original_language", "decade"],
+      "features": {"facetSearch": true, "filter": {"equality": true, "comparison": false}}
+    },
+    {
+      "attributePatterns": [
+        "release_year", "imdb_rating", "rt_score", "meta_score",
+        "tmdb_rating", "consensus_quality_score", "search_rank_score"
+      ],
+      "features": {"facetSearch": false, "filter": {"equality": true, "comparison": true}}
+    },
+    {
+      "attributePatterns": ["director_names", "cast_names"],
+      "features": {"facetSearch": false, "filter": {"equality": true, "comparison": false}}
+    }
+  ],
+  "sortableAttributes": [
+    "search_rank_score", "consensus_quality_score", "release_year",
+    "imdb_rating", "rt_score", "meta_score"
+  ],
+  "rankingRules": [
+    "words", "typo", "proximity", "attributeRank", "sort",
+    "exactness", "wordPosition", "search_rank_score:desc"
+  ],
+  "typoTolerance": {
+    "enabled": true,
+    "minWordSizeForTypos": {"oneTypo": 5, "twoTypos": 9},
+    "disableOnNumbers": true,
+    "disableOnAttributes": ["imdb_id"]
+  },
+  "faceting": {"maxValuesPerFacet": 100},
+  "pagination": {"maxTotalHits": 1000},
+  "synonyms": {
+    "2": ["ii"], "ii": ["2"],
+    "3": ["iii"], "iii": ["3"],
+    "4": ["iv"], "iv": ["4"],
+    "&": ["and"], "and": ["&"],
+    "st": ["saint"], "saint": ["st"],
+    "dr": ["doctor"], "doctor": ["dr"],
+    "mr": ["mister"], "mister": ["mr"],
+    "sci-fi": ["science fiction"], "science fiction": ["sci-fi"]
+  }
+}
