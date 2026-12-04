@@ -36,6 +36,11 @@ Set up PostgreSQL and import a catalog you have rights to use. See the [database
 
 This product uses the TMDB API but is not endorsed or certified by TMDB. See the [TMDB attribution guidelines](https://www.themoviedb.org/about/logos-attribution).
 
+## Contributors
+
+- **Project maintainer** — [madhatterA](https://github.com/madhatterA)
+- **AI assistants** — Claude, Gemini, Codex, DeepSeek, GLM, and Kimi
+
 ## فارسی
 
 <div dir="rtl">
