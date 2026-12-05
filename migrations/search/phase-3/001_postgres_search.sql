@@ -68,14 +68,26 @@ LANGUAGE plpgsql STABLE SET pg_trgm.similarity_threshold = '0.35' AS $$
 DECLARE
   v_q text := lower(public.immutable_unaccent(btrim(COALESCE(p_query,''))));
   v_prefix text;
+  v_limit integer := least(greatest(COALESCE(p_limit,5),1),20);
+  v_exact_count integer;
 BEGIN
   IF v_q = '' THEN RETURN; END IF;
   v_prefix := replace(replace(replace(v_q, E'\\', E'\\\\'), '%', E'\\%'), '_', E'\\_');
+
+  -- Resolve all exact-name matches through the equality index before sorting the small result set.
+  RETURN QUERY WITH exact_matches AS MATERIALIZED (
+    SELECT p.person_id, p.name FROM catalog.people p
+    WHERE lower(public.immutable_unaccent(p.name))=v_q
+  )
+  SELECT candidate.person_id, candidate.name FROM exact_matches candidate
+  ORDER BY candidate.person_id
+  LIMIT v_limit;
+  GET DIAGNOSTICS v_exact_count = ROW_COUNT;
+  IF v_exact_count > 0 THEN RETURN; END IF;
+
   RETURN QUERY SELECT p.person_id, p.name FROM catalog.people p
-  WHERE lower(public.immutable_unaccent(p.name))=v_q
-     OR lower(public.immutable_unaccent(p.name)) LIKE v_prefix || '%' ESCAPE E'\\'
+  WHERE lower(public.immutable_unaccent(p.name)) LIKE v_prefix || '%' ESCAPE E'\\'
      OR lower(public.immutable_unaccent(p.name)) % v_q
-  ORDER BY (lower(public.immutable_unaccent(p.name))=v_q) DESC,
-    similarity(lower(public.immutable_unaccent(p.name)),v_q) DESC, p.person_id
-  LIMIT least(greatest(COALESCE(p_limit,5),1),20);
+  ORDER BY similarity(lower(public.immutable_unaccent(p.name)),v_q) DESC, p.person_id
+  LIMIT v_limit;
 END $$;

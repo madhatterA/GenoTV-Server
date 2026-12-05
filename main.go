@@ -173,9 +173,17 @@ func (s *server) serveCatalogue(w http.ResponseWriter, r *http.Request, database
 	if err := validateSettings(path, q); err != nil {
 		w.Header().Set("Cache-Control", "no-store")
 		if errors.Is(err, errBadPath) {
-			http.Error(w, "not found", http.StatusNotFound)
+			if databaseOnly {
+				writeCatalogueError(w, http.StatusNotFound, "not found")
+			} else {
+				http.Error(w, "not found", http.StatusNotFound)
+			}
 		} else {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			if databaseOnly {
+				writeCatalogueError(w, http.StatusBadRequest, err.Error())
+			} else {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+			}
 		}
 		return
 	}
@@ -194,8 +202,8 @@ func (s *server) serveCatalogue(w http.ResponseWriter, r *http.Request, database
 		}
 		return
 	}
-	// Trending and season metadata must be refreshed, even on the catalogue route.
-	liveCatalogue := databaseOnly && (strings.HasPrefix(path, "trending/") || reSeason.MatchString(path) || reTv.MatchString(path))
+	// Trending metadata must be refreshed on catalogue requests; title details stay local.
+	liveCatalogue := databaseOnly && strings.HasPrefix(path, "trending/")
 	if k, _, tkey, ok := titleInfo(path, lang); ok {
 		kind, key = k, tkey // 7.11: one row per title per language
 	}
@@ -203,7 +211,11 @@ func (s *server) serveCatalogue(w http.ResponseWriter, r *http.Request, database
 	if err != nil {
 		s.log.Error("store read failed", "key", key, "err", err)
 		w.Header().Set("Cache-Control", "no-store")
-		http.Error(w, "db error", http.StatusInternalServerError)
+		if databaseOnly {
+			writeCatalogueError(w, http.StatusServiceUnavailable, "catalogue unavailable")
+		} else {
+			http.Error(w, "db error", http.StatusInternalServerError)
+		}
 		return
 	}
 	switch now := time.Now(); {
@@ -211,8 +223,7 @@ func (s *server) serveCatalogue(w http.ResponseWriter, r *http.Request, database
 		if s.serveCatalogueDatabaseFallback(w, r, path) {
 			return
 		}
-		w.Header().Set("Cache-Control", "no-store")
-		http.NotFound(w, r)
+		writeCatalogueError(w, http.StatusNotFound, "not found")
 		return
 	case liveCatalogue && (res == nil || !res.fresh.After(now)):
 		if !s.limits.allow(clientIP(r), true) {
@@ -227,7 +238,11 @@ func (s *server) serveCatalogue(w http.ResponseWriter, r *http.Request, database
 				return
 			}
 			w.Header().Set("Cache-Control", "no-store")
-			http.Error(w, "upstream unavailable", http.StatusBadGateway)
+			if databaseOnly {
+				writeCatalogueError(w, http.StatusBadGateway, "upstream unavailable")
+			} else {
+				http.Error(w, "upstream unavailable", http.StatusBadGateway)
+			}
 			return
 		}
 		s.stats.fetched.Add(1)

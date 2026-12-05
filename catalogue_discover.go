@@ -17,6 +17,8 @@ var catalogueGenreNames = map[int]string{
 	28: "action", 35: "comedy", 36: "history", 37: "western", 53: "thriller",
 	80: "crime", 99: "documentary", 878: "sci-fi", 9648: "mystery", 10402: "music",
 	10749: "romance", 10751: "family", 10752: "war", 10765: "sci-fi",
+	10759: "action & adventure", 10762: "kids", 10763: "news", 10764: "reality",
+	10766: "soap", 10767: "talk", 10768: "war & politics", 10770: "tv movie",
 }
 
 // NewCatalogueDiscoverHandler adapts the supported v0.4 catalogue query and
@@ -51,23 +53,38 @@ func NewCatalogueDiscoverHandler(discover http.Handler) http.Handler {
 			http.Error(w, "invalid discover response", http.StatusBadGateway)
 			return
 		}
+		dates := map[int64]string(nil)
+		if lookup, ok := discover.(DiscoverDateLookup); ok {
+			ids := make([]int64, 0, len(response.Results))
+			for _, hit := range response.Results {
+				if hit.TMDBID > 0 {
+					ids = append(ids, hit.TMDBID)
+				}
+			}
+			var err error
+			dates, err = lookup.LookupDiscoverDates(r.Context(), kind, ids)
+			if err != nil {
+				http.Error(w, "catalogue dates unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		}
 		results := make([]map[string]any, 0, len(response.Results))
 		for _, hit := range response.Results {
-			row := map[string]any{"id": hit.TMDBID, "poster_path": hit.PosterPath, "genre_ids": catalogueGenreIDs(hit.Genres)}
+			row := map[string]any{"id": hit.TMDBID, "poster_path": hit.PosterPath, "genre_ids": catalogueGenreIDs(hit.Genres, kind)}
+			dateKey := "release_date"
+			if kind == "tv" {
+				dateKey = "first_air_date"
+			}
+			if date := dates[hit.TMDBID]; date != "" {
+				row[dateKey] = date
+			}
 			if hit.OriginalLanguage != "" {
 				row["original_language"] = hit.OriginalLanguage
 			}
 			if hit.TMDBRating != 0 {
 				row["vote_average"] = hit.TMDBRating
 			}
-			if hit.ReleaseYear != 0 {
-				date := strconv.Itoa(hit.ReleaseYear)
-				if kind == "tv" {
-					row["name"], row["first_air_date"] = hit.Title, date
-				} else {
-					row["title"], row["release_date"] = hit.Title, date
-				}
-			} else if kind == "tv" {
+			if kind == "tv" {
 				row["name"] = hit.Title
 			} else {
 				row["title"] = hit.Title
@@ -77,7 +94,7 @@ func NewCatalogueDiscoverHandler(discover http.Handler) http.Handler {
 		pages := int(math.Ceil(float64(response.Total) / float64(response.PageSize)))
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(map[string]any{"results": results, "total_pages": pages, "total_results": response.Total})
+		_ = json.NewEncoder(w).Encode(map[string]any{"page": response.Page, "results": results, "total_pages": pages, "total_results": response.Total})
 	})
 }
 
@@ -134,7 +151,7 @@ func translateCatalogueDiscoverQuery(kind string, input url.Values) (url.Values,
 		for _, rawID := range ids {
 			id, err := strconv.Atoi(rawID)
 			name, ok := catalogueGenreNames[id]
-			if err != nil || !ok {
+			if err != nil || !ok || !catalogueGenreAllowed(kind, id) {
 				return nil, fmt.Errorf("unsupported genre %s", rawID)
 			}
 			for _, part := range strings.Split(name, ",") {
@@ -185,14 +202,21 @@ func catalogueDiscoverYear(value string) (int, error) {
 	return strconv.Atoi(value[:4])
 }
 
-func catalogueGenreIDs(genres []string) []int {
+func catalogueGenreIDs(genres []string, kind string) []int {
 	ids := make([]int, 0, len(genres))
 	for id, name := range catalogueGenreNames {
-		if id == 10765 || strings.Contains(name, ",") {
+		if strings.Contains(name, ",") || !catalogueGenreAllowed(kind, id) {
 			continue
 		}
 		for _, genre := range genres {
-			if strings.EqualFold(genre, name) || (name == "sci-fi" && (strings.EqualFold(genre, "Science Fiction") || strings.EqualFold(genre, "Sci-Fi & Fantasy"))) {
+			matched := strings.EqualFold(genre, name)
+			if kind == "movie" && id == 878 {
+				matched = strings.EqualFold(genre, "Science Fiction")
+			}
+			if kind == "tv" && id == 10765 {
+				matched = strings.EqualFold(genre, "Sci-Fi & Fantasy")
+			}
+			if matched {
 				ids = append(ids, id)
 				break
 			}
@@ -200,4 +224,13 @@ func catalogueGenreIDs(genres []string) []int {
 	}
 	sort.Ints(ids)
 	return ids
+}
+
+func catalogueGenreAllowed(kind string, id int) bool {
+	tvOnly := map[int]bool{10759: true, 10762: true, 10763: true, 10764: true, 10765: true, 10766: true, 10767: true, 10768: true}
+	movieOnly := map[int]bool{12: true, 14: true, 27: true, 28: true, 36: true, 37: true, 53: true, 878: true, 10402: true, 10752: true, 10770: true}
+	if kind == "tv" {
+		return !movieOnly[id]
+	}
+	return !tvOnly[id]
 }

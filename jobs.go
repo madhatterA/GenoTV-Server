@@ -80,6 +80,9 @@ func tickAt(ctx context.Context, hourUTC int, fn func(context.Context)) {
 
 // Refresh the first page on a fixed cadence even when nobody opens the app.
 func (s *server) refreshTrending(ctx context.Context) {
+	if !populationEnabled() {
+		return
+	}
 	for _, path := range []string{"trending/movie/week", "trending/tv/week"} {
 		q := url.Values{"page": {"1"}, "language": {"en-US"}}
 		key, err := canonicalKey(path, q)
@@ -114,6 +117,9 @@ func (s *server) flushHits(ctx context.Context) {
 // refreshStale: up to 300 stale rows that had at least one hit in the last
 // 30 days, most-requested first; rows nobody asked for stay stale (7.8).
 func (s *server) refreshStale(ctx context.Context) {
+	if !populationEnabled() {
+		return
+	}
 	keys, err := s.store.staleWithHits(ctx, 300)
 	if err != nil {
 		s.log.Error("stale select failed", "err", err)
@@ -131,6 +137,9 @@ func (s *server) refreshStale(ctx context.Context) {
 // refreshHot: the 2,000 keys with the most hits in the last 7 days whose row
 // goes stale within the next 6 h, refreshed early (7.8).
 func (s *server) refreshHot(ctx context.Context) {
+	if !populationEnabled() {
+		return
+	}
 	keys, err := s.store.hotKeys(ctx, 2000, "6 hours")
 	if err != nil {
 		s.log.Error("hot keys select failed", "err", err)
@@ -156,6 +165,10 @@ func (s *server) pruneNow(ctx context.Context) {
 // seedIfNeeded: once, when responses has < 1,000 title rows (first day only,
 // before there are any hits). Idempotent: fresh rows are skipped.
 func (s *server) seedIfNeeded(ctx context.Context) {
+	if !populationEnabled() {
+		s.log.Info("seed disabled (POPULATION env)")
+		return
+	}
 	// The owner pauses population (SEED=off in /etc/genometa/.env via
 	// env-sync.sh) so the TMDB limit is spent gradually, not on day one.
 	if getenv("SEED", "on") != "on" {

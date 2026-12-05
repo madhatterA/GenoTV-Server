@@ -151,12 +151,13 @@ func (h *searchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	hotCount := 0
 	var topScore *float64
 	tierUsed := "hot"
+	coldSucceeded := false
 	if query.ID.Kind != SearchIDNone {
 		tierUsed = "id_shortcut"
 	}
 	writeSuccess := func() {
 		if h.lifecycle != nil && queryID != "" {
-			if tierUsed != "id_shortcut" && response.ColdSearched {
+			if tierUsed != "id_shortcut" && coldSucceeded {
 				tierUsed = "cold"
 			}
 			for i := range response.Media {
@@ -255,9 +256,14 @@ func (h *searchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	coldLatency := time.Since(coldStarted)
 	if coldErr != nil {
 		h.logFailure(queryID, "ok", hotLatency, searchOutcome(coldErr), coldLatency)
+		if len(response.Media)+len(response.People) > 0 {
+			writeSuccess()
+			return
+		}
 		searchError(w, http.StatusServiceUnavailable, "search backend unavailable")
 		return
 	}
+	coldSucceeded = true
 	writeSuccess()
 }
 

@@ -86,6 +86,9 @@ type fetched struct {
 }
 
 var errUpstream = fmt.Errorf("tmdb upstream failed")
+var errPopulationDisabled = fmt.Errorf("background metadata population is disabled")
+
+func populationEnabled() bool { return getenv("POPULATION", "off") == "on" }
 
 // A v3 credential rides in the upstream URL, and Go's transport errors quote
 // the whole URL — every error we return or log is scrubbed of it.
@@ -171,6 +174,9 @@ func (c *tmdbClient) fetchOne(ctx context.Context, key, path string, q url.Value
 // fetchSingle deduplicates concurrent misses on one key (7.4 step 4:
 // 100 users asking at once = 1 TMDB call), stores the row and returns it.
 func (s *server) fetchSingle(ctx context.Context, key, path string, q url.Values, kind string, background bool) (*storedResponse, error) {
+	if !populationEnabled() && background {
+		return nil, errPopulationDisabled
+	}
 	v, err, _ := s.tmdb.sf.Do(key, func() (any, error) {
 		if existing, err := s.store.get(ctx, key); err == nil && existing != nil && existing.fresh.After(time.Now()) {
 			return existing, nil // another goroutine refreshed it while we waited
@@ -180,6 +186,10 @@ func (s *server) fetchSingle(ctx context.Context, key, path string, q url.Values
 			return nil, err
 		}
 		fresh := time.Now().Add(freshnessFor(path, kind, f))
+		result := &storedResponse{status: f.status, body: f.body, etag: f.etag, fresh: fresh, fetchedAt: time.Now(), kind: f.kind}
+		if !populationEnabled() {
+			return result, nil
+		}
 		_, id := pathTmdbID(path)
 		if err := s.store.put(ctx, &putRequest{
 			key: key, kind: f.kind, tmdbID: id,
@@ -187,7 +197,7 @@ func (s *server) fetchSingle(ctx context.Context, key, path string, q url.Values
 		}); err != nil {
 			return nil, err
 		}
-		return &storedResponse{status: f.status, body: f.body, etag: f.etag, fresh: fresh, fetchedAt: time.Now(), kind: f.kind}, nil
+		return result, nil
 	})
 	if err != nil {
 		return nil, err

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -12,16 +13,24 @@ import (
 )
 
 var catalogueSeasonPath = regexp.MustCompile(`^tv/(\d+)/season/(\d+)$`)
+var catalogueEpisodePath = regexp.MustCompile(`^tv/(\d+)/season/(\d+)/episode/(\d+)$`)
 var catalogueTitlePath = regexp.MustCompile(`^(movie|tv)/(\d+)$`)
+var catalogueGenreListPath = regexp.MustCompile(`^genre/(movie|tv)/list$`)
 
 // serveCatalogueDatabaseFallback serves only fields already present in the
 // first-party title and IMDb episode tables. Missing TMDB-only fields stay absent.
 func (s *server) serveCatalogueDatabaseFallback(w http.ResponseWriter, r *http.Request, path string) bool {
-	if s.pool == nil {
-		return false
+	if match := catalogueEpisodePath.FindStringSubmatch(path); match != nil {
+		return s.serveCatalogueEpisode(w, r, match[1], match[2], match[3])
 	}
 	if match := catalogueSeasonPath.FindStringSubmatch(path); match != nil {
 		return s.serveCatalogueSeason(w, r, match[1], match[2])
+	}
+	if match := catalogueGenreListPath.FindStringSubmatch(path); match != nil {
+		return s.serveCatalogueGenreList(w, r, match[1])
+	}
+	if s.pool == nil {
+		return false
 	}
 	if match := catalogueTitlePath.FindStringSubmatch(path); match != nil {
 		return s.serveCatalogueTitle(w, r, match[1], match[2])
@@ -35,46 +44,138 @@ func (s *server) serveCatalogueTitle(w http.ResponseWriter, r *http.Request, kin
 		return false
 	}
 	var title, originalTitle, language, overview, imdbID string
-	var releaseDate, posterPath *string
-	var genres, productionCountries, originCountries []string
+	var tvdbID *int
+	var status, typeName, tagline, homepage *string
+	var releaseDate, lastAirDate, posterPath, backdropPath *string
+	var genres, keywords, productionCompanies, productionCountries, spokenLanguages []string
+	var networks, creators, directors, writers, castNames []string
+	var budget, revenue *int64
 	var popularity, rating *float64
-	var runtime, seasons *int
+	var votes, runtime, seasons, episodes *int
+	var inProduction, adult *bool
 	err = s.pool.QueryRow(r.Context(), `SELECT COALESCE(t.title,''), COALESCE(t.original_title,''),
-		COALESCE(t.original_language,''), COALESCE(t.overview,''), COALESCE(t.imdb_id,''),
-		t.release_date::text, COALESCE(t.genres,'{}'), m.poster_path, t.popularity,
-		t.tmdb_rating, t.runtime, t.number_of_seasons,
-		COALESCE(t.production_countries,'{}'), COALESCE(t.origin_countries,'{}')
+		COALESCE(t.original_language,''), COALESCE(t.overview,''), COALESCE(t.imdb_id,''), t.tvdb_id,
+		t.release_date::text, t.last_air_date::text, COALESCE(t.genres,'{}'),
+		COALESCE(t.keywords,'{}'), COALESCE(t.production_companies,'{}'),
+		COALESCE(t.production_countries,'{}'), COALESCE(t.spoken_languages,'{}'),
+		COALESCE(t.networks,'{}'), COALESCE(t.created_by,'{}'),
+		COALESCE(t.directors,'{}'), COALESCE(t.writers,'{}'), COALESCE(t.cast_names,'{}'), t.status, t.type,
+		t.tagline, t.homepage, t.budget, t.revenue, t.adult, t.in_production,
+		t.number_of_episodes, t.tmdb_votes, m.poster_path,
+		(SELECT i.path FROM catalog.image_links i WHERE i.kind=t.kind AND i.tmdb_id=t.tmdb_id
+		 AND i.role='backdrop' ORDER BY i.rank LIMIT 1), t.popularity, t.tmdb_rating,
+		t.runtime, t.number_of_seasons
 		FROM catalog.titles t LEFT JOIN public.media_search_catalog m
 		ON m.media_type=t.kind AND m.tmdb_id=t.tmdb_id
 		WHERE t.kind=$1 AND t.tmdb_id=$2`, kind, id).Scan(
-		&title, &originalTitle, &language, &overview, &imdbID, &releaseDate,
-		&genres, &posterPath, &popularity, &rating, &runtime, &seasons,
-		&productionCountries, &originCountries,
+		&title, &originalTitle, &language, &overview, &imdbID, &tvdbID, &releaseDate,
+		&lastAirDate, &genres, &keywords, &productionCompanies, &productionCountries,
+		&spokenLanguages, &networks, &creators, &directors, &writers, &castNames,
+		&status, &typeName, &tagline, &homepage,
+		&budget, &revenue, &adult, &inProduction, &episodes, &votes, &posterPath,
+		&backdropPath, &popularity, &rating, &runtime, &seasons,
 	)
 	if err != nil {
-		if !errors.Is(err, pgx.ErrNoRows) && s.log != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false
+		}
+		if s.log != nil {
 			s.log.Error("catalogue title fallback query failed", "kind", kind, "id", id, "err", err)
 		}
-		return false
+		writeCatalogueError(w, http.StatusServiceUnavailable, "catalogue unavailable")
+		return true
 	}
 	body := map[string]any{
-		"id": id, "original_title": originalTitle, "original_language": language,
-		"overview": overview, "genres": genreNames(genres),
-		"external_ids":         map[string]any{"imdb_id": imdbID},
+		"id": id, "original_language": language,
+		"overview": overview, "genres": catalogueGenreDetails(genres, kind),
 		"production_countries": productionCountryDetails(productionCountries),
+	}
+	externalIDs := map[string]any{}
+	if imdbID != "" {
+		externalIDs["imdb_id"] = imdbID
+	}
+	if kind == "tv" && tvdbID != nil {
+		externalIDs["tvdb_id"] = *tvdbID
+	}
+	if len(externalIDs) > 0 {
+		body["external_ids"] = externalIDs
+	}
+	if credits, ok := s.catalogueCredits(r, imdbID, directors, writers, castNames); ok {
+		body["credits"] = credits
+	}
+	if status != nil {
+		body["status"] = *status
+	}
+	if typeName != nil {
+		body["type"] = *typeName
+	}
+	if tagline != nil {
+		body["tagline"] = *tagline
+	}
+	if homepage != nil {
+		body["homepage"] = *homepage
+	}
+	if lastAirDate != nil {
+		body["last_air_date"] = *lastAirDate
+	}
+	if adult != nil {
+		body["adult"] = *adult
+	}
+	if inProduction != nil {
+		body["in_production"] = *inProduction
+	}
+	if votes != nil {
+		body["vote_count"] = *votes
+	}
+	if budget != nil {
+		body["budget"] = *budget
+	}
+	if revenue != nil {
+		body["revenue"] = *revenue
+	}
+	if backdropPath != nil {
+		body["backdrop_path"] = *backdropPath
+	}
+	body["production_companies"] = namedValues(productionCompanies)
+	body["spoken_languages"] = namedValues(spokenLanguages)
+	if len(keywords) != 0 {
+		key := "keywords"
+		if kind == "tv" {
+			key = "results"
+		}
+		body["keywords"] = map[string]any{key: namedValues(keywords)}
 	}
 	if kind == "tv" {
 		body["name"] = title
+		body["original_name"] = originalTitle
 		body["first_air_date"] = valueOrEmpty(releaseDate)
-		body["origin_country"] = originCountries
+		body["networks"] = namedValues(networks)
+		body["created_by"] = namedValues(creators)
 		if runtime != nil {
 			body["episode_run_time"] = []int{*runtime}
 		}
-		if seasons != nil {
-			body["number_of_seasons"] = *seasons
-		}
 		if details, ok := s.catalogueSeasonSummaries(r, imdbID); ok {
 			body["seasons"] = details
+			localEpisodes, localSeasons := catalogueSummaryCounts(details)
+			if episodes != nil && *episodes > localEpisodes {
+				localEpisodes = *episodes
+			}
+			if localEpisodes > 0 {
+				body["number_of_episodes"] = localEpisodes
+			}
+			if seasons != nil && *seasons > localSeasons {
+				localSeasons = *seasons
+			}
+			if localSeasons > 0 {
+				body["number_of_seasons"] = localSeasons
+			}
+		} else {
+			if episodes != nil && *episodes > 0 {
+				body["number_of_episodes"] = *episodes
+			}
+			if seasons != nil && *seasons > 0 {
+				body["number_of_seasons"] = *seasons
+			}
 		}
 	} else {
 		body["title"] = title
@@ -92,7 +193,205 @@ func (s *server) serveCatalogueTitle(w http.ResponseWriter, r *http.Request, kin
 	if rating != nil {
 		body["vote_average"] = *rating
 	}
+	if kind == "movie" {
+		body["original_title"] = originalTitle
+	}
 	writeCatalogueFallback(w, body)
+	return true
+}
+
+func (s *server) catalogueCredits(r *http.Request, imdbID string, directors, writers, castNames []string) (map[string]any, bool) {
+	cast := make([]map[string]any, 0)
+	crew := make([]map[string]any, 0)
+	if imdbID != "" {
+		rows, err := s.pool.Query(r.Context(), `SELECT c.category, c.job, c.characters,
+		COALESCE(p.name,''), c.ordering FROM catalog.credits c
+		LEFT JOIN catalog.people p ON p.person_id=c.person_id
+		WHERE c.imdb_id=$1 AND p.name IS NOT NULL ORDER BY c.ordering LIMIT 200`, imdbID)
+		if err != nil {
+			if s.log != nil {
+				s.log.Error("catalogue credits fallback query failed", "imdb_id", imdbID, "err", err)
+			}
+		} else {
+			defer rows.Close()
+			for rows.Next() {
+				var category, name string
+				var job *string
+				var characters []string
+				var order int
+				if err := rows.Scan(&category, &job, &characters, &name, &order); err != nil {
+					if s.log != nil {
+						s.log.Error("catalogue credits fallback scan failed", "imdb_id", imdbID, "err", err)
+					}
+					return nil, false
+				}
+				if category == "actor" || category == "actress" {
+					credit := map[string]any{"name": name, "order": order}
+					if len(characters) != 0 {
+						credit["character"] = strings.Join(characters, ", ")
+					}
+					cast = append(cast, credit)
+				} else {
+					jobName := ""
+					if job != nil {
+						jobName = *job
+					}
+					if jobName == "" {
+						jobName = category
+						if jobName == "" {
+							jobName = "Crew"
+						} else {
+							jobName = strings.ToUpper(jobName[:1]) + jobName[1:]
+						}
+					}
+					crew = append(crew, map[string]any{"name": name, "job": jobName})
+				}
+			}
+			if err := rows.Err(); err != nil {
+				if s.log != nil {
+					s.log.Error("catalogue credits fallback rows failed", "imdb_id", imdbID, "err", err)
+				}
+				return nil, false
+			}
+		}
+	}
+	if len(cast) == 0 {
+		for i, name := range castNames {
+			cast = append(cast, map[string]any{"name": name, "order": i})
+		}
+	}
+	if len(crew) == 0 {
+		for _, name := range directors {
+			crew = append(crew, map[string]any{"name": name, "job": "Director"})
+		}
+		for _, name := range writers {
+			crew = append(crew, map[string]any{"name": name, "job": "Writer"})
+		}
+	}
+	return map[string]any{"cast": cast, "crew": crew}, true
+}
+
+func catalogueGenreDetails(genres []string, kind string) []map[string]any {
+	result := make([]map[string]any, 0, len(genres))
+	for _, name := range genres {
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
+		ids := catalogueGenreIDs([]string{name}, kind)
+		if len(ids) == 0 {
+			result = append(result, map[string]any{"name": name})
+			continue
+		}
+		result = append(result, map[string]any{"id": ids[0], "name": name})
+	}
+	return result
+}
+
+func namedValues(values []string) []map[string]any {
+	result := make([]map[string]any, 0, len(values))
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			result = append(result, map[string]any{"name": value})
+		}
+	}
+	return result
+}
+
+func (s *server) serveCatalogueEpisode(w http.ResponseWriter, r *http.Request, rawID, rawSeason, rawEpisode string) bool {
+	unavailable := func() bool {
+		writeCatalogueError(w, http.StatusServiceUnavailable, "catalogue unavailable")
+		return true
+	}
+	if s.pool == nil {
+		return unavailable()
+	}
+	id, err := strconv.Atoi(rawID)
+	if err != nil {
+		return false
+	}
+	season, err := strconv.Atoi(rawSeason)
+	if err != nil {
+		return false
+	}
+	episode, err := strconv.Atoi(rawEpisode)
+	if err != nil {
+		return false
+	}
+	var imdbID string
+	if err := s.pool.QueryRow(r.Context(), `SELECT COALESCE(imdb_id,'') FROM catalog.titles
+		WHERE kind='tv' AND tmdb_id=$1`, id).Scan(&imdbID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false
+		}
+		if s.log != nil {
+			s.log.Error("catalogue episode title lookup failed", "id", id, "err", err)
+		}
+		return unavailable()
+	}
+	if imdbID == "" {
+		return unavailable()
+	}
+	var name string
+	var runtime *int
+	if err := s.pool.QueryRow(r.Context(), `SELECT COALESCE(title,''), runtime FROM catalog.episodes
+		WHERE series_imdb_id=$1 AND season=$2 AND episode=$3`, imdbID, season, episode).Scan(&name, &runtime); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false
+		}
+		if s.log != nil {
+			s.log.Error("catalogue episode fallback query failed", "id", id, "season", season, "episode", episode, "err", err)
+		}
+		return unavailable()
+	}
+	body := map[string]any{"season_number": season, "episode_number": episode, "name": name}
+	if runtime != nil {
+		body["runtime"] = *runtime
+	}
+	writeCatalogueFallback(w, body)
+	return true
+}
+
+func (s *server) serveCatalogueGenreList(w http.ResponseWriter, r *http.Request, kind string) bool {
+	if s.pool == nil {
+		writeCatalogueError(w, http.StatusServiceUnavailable, "catalogue unavailable")
+		return true
+	}
+	rows, err := s.pool.Query(r.Context(), `SELECT DISTINCT unnest(genres) FROM catalog.titles
+		WHERE kind=$1 AND cardinality(genres)>0 ORDER BY 1`, kind)
+	if err != nil {
+		if s.log != nil {
+			s.log.Error("catalogue genre list query failed", "kind", kind, "err", err)
+		}
+		writeCatalogueError(w, http.StatusServiceUnavailable, "catalogue unavailable")
+		return true
+	}
+	defer rows.Close()
+	genres := make([]map[string]any, 0)
+	seen := make(map[int]struct{})
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			writeCatalogueError(w, http.StatusServiceUnavailable, "catalogue unavailable")
+			return true
+		}
+		for _, id := range catalogueGenreIDs([]string{name}, kind) {
+			if _, ok := seen[id]; !ok {
+				genres = append(genres, map[string]any{"id": id, "name": name})
+				seen[id] = struct{}{}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil || len(genres) == 0 {
+		if err != nil && s.log != nil {
+			s.log.Error("catalogue genre list rows failed", "kind", kind, "err", err)
+		}
+		writeCatalogueError(w, http.StatusServiceUnavailable, "catalogue unavailable")
+		return true
+	}
+	sort.Slice(genres, func(i, j int) bool {
+		return genres[i]["id"].(int) < genres[j]["id"].(int)
+	})
+	writeCatalogueFallback(w, map[string]any{"genres": genres})
 	return true
 }
 
@@ -100,8 +399,9 @@ func (s *server) catalogueSeasonSummaries(r *http.Request, seriesIMDbID string) 
 	if seriesIMDbID == "" {
 		return nil, false
 	}
-	rows, err := s.pool.Query(r.Context(), `SELECT season, count(*) FROM catalog.episodes
-		WHERE series_imdb_id=$1 AND season IS NOT NULL GROUP BY season ORDER BY season`, seriesIMDbID)
+	rows, err := s.pool.Query(r.Context(), `SELECT season, count(DISTINCT episode) FROM catalog.episodes
+		WHERE series_imdb_id=$1 AND season IS NOT NULL AND episode IS NOT NULL
+		GROUP BY season ORDER BY season`, seriesIMDbID)
 	if err != nil {
 		if s.log != nil {
 			s.log.Error("catalogue season summary query failed", "series_imdb_id", seriesIMDbID, "err", err)
@@ -131,7 +431,27 @@ func (s *server) catalogueSeasonSummaries(r *http.Request, seriesIMDbID string) 
 	return result, true
 }
 
+func catalogueSummaryCounts(seasons []map[string]any) (episodeCount, seasonCount int) {
+	for _, season := range seasons {
+		episodes, _ := season["episode_count"].(int)
+		number, _ := season["season_number"].(int)
+		episodeCount += episodes
+		if number > 0 {
+			seasonCount++
+		}
+	}
+	return episodeCount, seasonCount
+}
+
 func (s *server) serveCatalogueSeason(w http.ResponseWriter, r *http.Request, rawID, rawSeason string) bool {
+	unavailable := func() bool {
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, "catalogue unavailable", http.StatusServiceUnavailable)
+		return true
+	}
+	if s.pool == nil {
+		return unavailable()
+	}
 	id, err := strconv.Atoi(rawID)
 	if err != nil {
 		return false
@@ -141,15 +461,19 @@ func (s *server) serveCatalogueSeason(w http.ResponseWriter, r *http.Request, ra
 		return false
 	}
 	var imdbID string
-	if err := s.pool.QueryRow(r.Context(), `SELECT COALESCE(imdb_id,'') FROM catalog.titles
-		WHERE kind='tv' AND tmdb_id=$1`, id).Scan(&imdbID); err != nil {
-		if !errors.Is(err, pgx.ErrNoRows) && s.log != nil {
+	var numberOfSeasons *int
+	if err := s.pool.QueryRow(r.Context(), `SELECT COALESCE(imdb_id,''), number_of_seasons FROM catalog.titles
+		WHERE kind='tv' AND tmdb_id=$1`, id).Scan(&imdbID, &numberOfSeasons); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false
+		}
+		if s.log != nil {
 			s.log.Error("catalogue season title lookup failed", "id", id, "err", err)
 		}
-		return false
+		return unavailable()
 	}
 	if imdbID == "" {
-		return false
+		return unavailable()
 	}
 	rows, err := s.pool.Query(r.Context(), `SELECT episode, title, runtime FROM catalog.episodes
 		WHERE series_imdb_id=$1 AND season=$2 AND episode IS NOT NULL ORDER BY episode`, imdbID, season)
@@ -157,7 +481,7 @@ func (s *server) serveCatalogueSeason(w http.ResponseWriter, r *http.Request, ra
 		if s.log != nil {
 			s.log.Error("catalogue season fallback query failed", "id", id, "season", season, "err", err)
 		}
-		return false
+		return unavailable()
 	}
 	defer rows.Close()
 	episodes := make([]map[string]any, 0)
@@ -169,7 +493,7 @@ func (s *server) serveCatalogueSeason(w http.ResponseWriter, r *http.Request, ra
 			if s.log != nil {
 				s.log.Error("catalogue season fallback scan failed", "id", id, "season", season, "err", err)
 			}
-			return false
+			return unavailable()
 		}
 		episodes = append(episodes, catalogueEpisodeResponse(season, number, name, runtime))
 	}
@@ -177,10 +501,13 @@ func (s *server) serveCatalogueSeason(w http.ResponseWriter, r *http.Request, ra
 		if s.log != nil {
 			s.log.Error("catalogue season fallback rows failed", "id", id, "season", season, "err", err)
 		}
-		return false
+		return unavailable()
 	}
 	if len(episodes) == 0 {
-		return false
+		if numberOfSeasons != nil && (season < 1 || season > *numberOfSeasons) {
+			return false
+		}
+		return unavailable()
 	}
 	writeCatalogueFallback(w, map[string]any{
 		"season_number": season, "name": seasonName(season), "episodes": episodes,
@@ -196,16 +523,6 @@ func catalogueEpisodeResponse(season, number int, name *string, runtime *int) ma
 		episode["runtime"] = *runtime
 	}
 	return episode
-}
-
-func genreNames(genres []string) []map[string]any {
-	result := make([]map[string]any, 0, len(genres))
-	for _, name := range genres {
-		if strings.TrimSpace(name) != "" {
-			result = append(result, map[string]any{"name": name})
-		}
-	}
-	return result
 }
 
 func seasonName(number int) string {
@@ -227,4 +544,19 @@ func writeCatalogueFallback(w http.ResponseWriter, body any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(body)
+}
+
+func writeCatalogueError(w http.ResponseWriter, status int, message string) {
+	code := 11
+	if status == http.StatusNotFound {
+		code = 34
+	} else if status == http.StatusBadRequest {
+		code = 6
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"success": false, "status_code": code, "status_message": message,
+	})
 }

@@ -64,6 +64,10 @@ type DiscoverArchive interface {
 	Discover(context.Context, DiscoverQuery) (DiscoverResult, error)
 }
 
+type DiscoverDateLookup interface {
+	LookupDiscoverDates(context.Context, string, []int64) (map[int64]string, error)
+}
+
 type discoverResponse struct {
 	Results  []SearchHit     `json:"results"`
 	Total    int64           `json:"total"`
@@ -137,6 +141,14 @@ func (h *discoverHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Results: result.Items, Total: result.Total, Page: query.Page, PageSize: query.PageSize,
 		Source: source, Tier: tier, Facets: facets,
 	})
+}
+
+func (h *discoverHandler) LookupDiscoverDates(ctx context.Context, kind string, ids []int64) (map[int64]string, error) {
+	lookup, ok := h.archive.(DiscoverDateLookup)
+	if !ok {
+		return nil, errors.New("discover date lookup unavailable")
+	}
+	return lookup.LookupDiscoverDates(ctx, kind, ids)
 }
 
 func parseDiscoverQuery(values url.Values) (DiscoverQuery, error) {
@@ -325,6 +337,8 @@ func discoverFloat(values url.Values, key string, min, max float64) (float64, er
 
 var discoverGenreAliases = map[string][]string{
 	"action": {"Action"}, "adventure": {"Adventure"}, "animation": {"Animation"}, "comedy": {"Comedy"}, "crime": {"Crime"},
+	"action & adventure": {"Action & Adventure"}, "kids": {"Kids"}, "news": {"News"}, "reality": {"Reality"},
+	"soap": {"Soap"}, "talk": {"Talk"}, "war & politics": {"War & Politics"},
 	"documentary": {"Documentary"}, "drama": {"Drama"}, "family": {"Family"}, "fantasy": {"Fantasy"}, "history": {"History"},
 	"horror": {"Horror"}, "music": {"Music"}, "mystery": {"Mystery"}, "romance": {"Romance"}, "sci-fi": {"Science Fiction", "Sci-Fi & Fantasy"},
 	"science fiction": {"Science Fiction", "Sci-Fi & Fantasy"}, "sci-fi & fantasy": {"Science Fiction", "Sci-Fi & Fantasy"},
@@ -530,6 +544,40 @@ func (p *postgresDiscoverRepository) Discover(ctx context.Context, query Discove
 		return DiscoverResult{}, err
 	}
 	return DiscoverResult{Items: items, Total: total}, nil
+}
+
+func (p *postgresDiscoverRepository) LookupDiscoverDates(ctx context.Context, kind string, ids []int64) (map[int64]string, error) {
+	dates := make(map[int64]string, len(ids))
+	if len(ids) == 0 {
+		return dates, nil
+	}
+	titleIDs := make([]int32, 0, len(ids))
+	for _, id := range ids {
+		if id > 0 && id <= math.MaxInt32 {
+			titleIDs = append(titleIDs, int32(id))
+		}
+	}
+	if len(titleIDs) == 0 {
+		return dates, nil
+	}
+	rows, err := p.pool.Query(ctx, `SELECT tmdb_id, to_char(release_date, 'YYYY-MM-DD')
+		FROM catalog.titles WHERE kind = $1 AND tmdb_id = ANY($2::integer[]) AND release_date IS NOT NULL`, kind, titleIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var date string
+		if err := rows.Scan(&id, &date); err != nil {
+			return nil, err
+		}
+		dates[id] = date
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return dates, nil
 }
 
 func buildDiscoverSQLWhere(query DiscoverQuery) (string, []any, error) {

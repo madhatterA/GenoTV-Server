@@ -303,7 +303,7 @@ func (s *server) serveRatings(w http.ResponseWriter, r *http.Request, databaseOn
 	s.hits.add("omdb/" + id)
 	// A live lookup only starts enrichment; the database reservation decides
 	// whether the live or backfill bucket still has room.
-	if s.omdb != nil && s.omdb.key != "" && rtChecked == nil {
+	if populationEnabled() && s.omdb != nil && s.omdb.key != "" && rtChecked == nil {
 		if s.limits.allow(clientIP(r), true) {
 			go s.omdb.fetchRT(id, quotaLive)
 		}
@@ -340,7 +340,7 @@ func (o *omdbState) fetchRT(id, bucket string) {
 // fetchRTComplete reports whether this attempt reached a terminal result.
 // A pre-existing catalog timestamp cannot prove this attempt refreshed it.
 func (o *omdbState) fetchRTComplete(id, bucket string) bool {
-	if o.key == "" || o.pool == nil {
+	if !populationEnabled() || o.key == "" || o.pool == nil {
 		return false
 	}
 	cacheCtx, cacheCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -462,7 +462,7 @@ type deferredOmdb struct {
 }
 
 func (s *server) drainDeferredOmdb(ctx context.Context) {
-	if s.omdb == nil || s.omdb.key == "" || s.pool == nil {
+	if !populationEnabled() || s.omdb == nil || s.omdb.key == "" || s.pool == nil {
 		return
 	}
 	tx, err := s.pool.Begin(ctx)
@@ -526,7 +526,7 @@ func (s *server) drainDeferredOmdb(ctx context.Context) {
 // omdbTopUp: 7.13's daily budget is spent on deferred live misses first, then
 // on the most-requested titles that have no current RT score.
 func (s *server) omdbTopUp(ctx context.Context) {
-	if s.omdb == nil || s.omdb.key == "" {
+	if !populationEnabled() || s.omdb == nil || s.omdb.key == "" {
 		return
 	}
 	s.drainDeferredOmdb(ctx)
