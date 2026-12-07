@@ -370,6 +370,15 @@ func getenv(k, def string) string {
 }
 
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "tmdb-catalogue-top250-write-pilot" {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Minute)
+		defer cancel()
+		if err := runTMDBTop250WritePilotCLI(ctx); err != nil {
+			fmt.Fprintln(os.Stderr, "TMDB top-250 write pilot failed")
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "tmdb-catalogue-write-pilot" {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 		defer cancel()
