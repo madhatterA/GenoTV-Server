@@ -333,6 +333,15 @@ func tmdbPilotAssertedFields(root map[string]json.RawMessage) []string {
 			fields = append(fields, spec.key)
 		}
 	}
+	// TV details use provider aliases for shared canonical columns.
+	for provider, canonical := range map[string]string{
+		"name": "title", "original_name": "original_title",
+		"first_air_date": "release_date", "episode_run_time": "runtime",
+	} {
+		if _, ok := root[provider]; ok {
+			fields = append(fields, canonical)
+		}
+	}
 	var external struct {
 		IMDb json.RawMessage `json:"imdb_id"`
 		TVDB json.RawMessage `json:"tvdb_id"`

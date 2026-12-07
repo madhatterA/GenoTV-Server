@@ -8,9 +8,28 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+func seedTMDBTop250SourceRun(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `INSERT INTO public.tmdb_authoritative_bulk_pilot_runs(run_id,status,selected_targets,cohort_sha256,max_attempts) VALUES($1,'complete','[]'::jsonb,$2,500)`, tmdbTop250CohortSourceRunID, hashJSON([]byte("[]"))); err != nil {
+		t.Fatal(err)
+	}
+	index := 0
+	for _, kind := range []string{"movie", "tv"} {
+		for id := 1; id <= 250; id++ {
+			index++
+			if _, err := pool.Exec(ctx, `INSERT INTO public.tmdb_authoritative_bulk_pilot_calls(run_id,target_index,entity_kind,tmdb_id,pre_row_sha256,scope_key) VALUES($1,$2,$3,$4,$5,'fixture')`, tmdbTop250CohortSourceRunID, index, kind, id, strings.Repeat("a", 64)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
 
 func TestTMDBTop250PilotPinsDeterministicTypedCohortAndCap(t *testing.T) {
 	pool := startTempPG(t)
@@ -31,6 +50,7 @@ func TestTMDBTop250PilotPinsDeterministicTypedCohortAndCap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	seedTMDBTop250SourceRun(t, ctx, pool)
 	targets, status, err := prepareTMDBTop250Run(ctx, pool, false)
 	if err != nil {
 		t.Fatal(err)
@@ -42,8 +62,8 @@ func TestTMDBTop250PilotPinsDeterministicTypedCohortAndCap(t *testing.T) {
 	if err != nil || resumedStatus != "running" || len(resumed) != 500 || resumed[499].PreRowHash != targets[499].PreRowHash {
 		t.Fatalf("pinned resume failed: status=%s targets=%d err=%v", resumedStatus, len(resumed), err)
 	}
-	if targets[0].Kind != "movie" || targets[0].ID != 1 || targets[249].Kind != "movie" || targets[249].ID != 250 || targets[250].Kind != "tv" || targets[250].ID != 1 || targets[499].ID != 250 {
-		t.Fatalf("unexpected rank/tie order: first=%+v movie250=%+v tv1=%+v tv250=%+v", targets[0], targets[249], targets[250], targets[499])
+	if targets[0].Kind != "movie" || targets[0].ID != 1 || targets[249].Kind != "movie" || targets[249].ID != 250 || targets[250].Kind != "tv" || targets[250].ID != 1 || targets[499].Kind != "tv" || targets[499].ID != 250 {
+		t.Fatalf("v2 cohort did not retain original typed ordering: first=%+v movie250=%+v tv1=%+v last=%+v", targets[0], targets[249], targets[250], targets[499])
 	}
 	if _, err := reserveTMDBTop250Attempt(ctx, pool, targets[0]); err != nil {
 		t.Fatal(err)
@@ -61,6 +81,42 @@ func TestTMDBTop250PilotPinsDeterministicTypedCohortAndCap(t *testing.T) {
 	var stillUsed int
 	if err := pool.QueryRow(ctx, `SELECT reserved_attempts FROM public.tmdb_authoritative_bulk_pilot_runs WHERE run_id=$1`, tmdbTop250RunID).Scan(&stillUsed); err != nil || stillUsed != 1 {
 		t.Fatalf("duplicate reservation changed durable counter: %d err=%v", stillUsed, err)
+	}
+}
+
+func TestTMDBTop250ProviderEmptyIsSeparateAndTVAliasesAreCanonicalized(t *testing.T) {
+	root := map[string]json.RawMessage{
+		"name":             json.RawMessage(`null`),
+		"original_name":    json.RawMessage(`""`),
+		"first_air_date":   json.RawMessage(`"2020-01-01"`),
+		"episode_run_time": json.RawMessage(`[]`),
+		"vote_average":     json.RawMessage(`0`),
+		"in_production":    json.RawMessage(`false`),
+	}
+	fields := tmdbPilotAssertedFields(root)
+	want := []string{"in_production", "original_title", "release_date", "runtime", "title", "vote_average"}
+	if fmt.Sprint(fields) != fmt.Sprint(want) {
+		t.Fatalf("aliases not normalized: got %v want %v", fields, want)
+	}
+	if got := tmdbTop250EmptyProviderFields("tv", root); fmt.Sprint(got) != "[original_title runtime title]" {
+		t.Fatalf("unexpected explicit-empty fields %v", got)
+	}
+	if got := tmdbTop250ProviderValue("tv", "title", root); string(got) != `null` {
+		t.Fatalf("provider alias value lost: %s", got)
+	}
+	before := map[string]json.RawMessage{"title": json.RawMessage(`"Established"`), "original_title": json.RawMessage(`"Established Original"`), "release_date": json.RawMessage(`null`), "runtime": json.RawMessage(`12`), "tmdb_rating": json.RawMessage(`7.1`), "in_production": json.RawMessage(`true`)}
+	after := map[string]json.RawMessage{"title": json.RawMessage(`"Established"`), "original_title": json.RawMessage(`"Established Original"`), "release_date": json.RawMessage(`"2020-01-01"`), "runtime": json.RawMessage(`12`), "tmdb_rating": json.RawMessage(`0`), "in_production": json.RawMessage(`false`)}
+	report := tmdbTop250ClassifyFields("tv", root, before, after, false)
+	for _, field := range report {
+		if field.Name == "title" && (field.Class != "provider_empty" || string(field.ProviderValue) != "null") {
+			t.Fatalf("empty title should be reported as provider_empty: %+v", field)
+		}
+		if field.Name == "vote_average" && field.Class != "authoritative_changed" {
+			t.Fatalf("zero is valid authoritative value: %+v", field)
+		}
+		if field.Name == "in_production" && field.Class != "authoritative_changed" {
+			t.Fatalf("false is valid authoritative value: %+v", field)
+		}
 	}
 }
 
@@ -85,6 +141,7 @@ func TestTMDBTop250PilotUsesWriterReportsPersistedArtworkAndResumes(t *testing.T
 			t.Fatal(err)
 		}
 	}
+	seedTMDBTop250SourceRun(t, ctx, pool)
 	targets, _, err := prepareTMDBTop250Run(ctx, pool, false)
 	if err != nil {
 		t.Fatal(err)
@@ -116,6 +173,19 @@ func TestTMDBTop250PilotUsesWriterReportsPersistedArtworkAndResumes(t *testing.T
 	if _, err := pool.Exec(ctx, `INSERT INTO catalog.tmdb_artwork_paths(entity_kind,tmdb_id,role,path,language,source_scope,preferred,observed_at) VALUES('movie',1,'poster','/poster.jpg','',$1,false,now()),('movie',1,'poster','/obsolete.jpg','',$1,false,now())`, posterScope); err != nil {
 		t.Fatal(err)
 	}
+	rootScope := scope.Endpoint + "|" + scope.Locale + "|" + scope.ScopeKey + "|images.posters"
+	if _, err := pool.Exec(ctx, `INSERT INTO catalog.tmdb_artwork_paths(entity_kind,tmdb_id,role,path,language,source_scope,preferred,observed_at) VALUES('movie',2,'poster','/other-title.jpg','',$1,false,now())`, rootScope); err != nil {
+		t.Fatal(err)
+	}
+	artTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	artSnapshot, err := tmdbTop250ArtworkSnapshot(ctx, artTx, scope)
+	_ = artTx.Rollback(ctx)
+	if err != nil || len(artSnapshot) != 2 {
+		t.Fatalf("artwork snapshot included another typed owner: items=%v err=%v", artSnapshot, err)
+	}
 	key, err := canonicalKey(fmt.Sprintf("%s/%d", cacheTarget.Kind, cacheTarget.ID), q)
 	if err != nil {
 		t.Fatal(err)
@@ -139,10 +209,13 @@ func TestTMDBTop250PilotUsesWriterReportsPersistedArtworkAndResumes(t *testing.T
 		t.Fatalf("provider requests=%d, want network+identity failure only", upstreamCalls)
 	}
 	var added, removed, confirmed, artRows, attempts int
-	var artBefore, artAfter, fieldReport, missing, jsonOnly []byte
+	var artBefore, artAfter, fieldReport, missing, jsonOnly, emptyFields []byte
 	var cacheReused bool
-	if err := pool.QueryRow(ctx, `SELECT artwork_added,artwork_removed,artwork_confirmed,artwork_rows,artwork_before,artwork_after,field_report,missing_db_fields,json_only_fields,cache_reused,http_attempt_no FROM public.tmdb_authoritative_bulk_pilot_calls WHERE run_id=$1 AND target_index=1`, tmdbTop250RunID).Scan(&added, &removed, &confirmed, &artRows, &artBefore, &artAfter, &fieldReport, &missing, &jsonOnly, &cacheReused, &attempts); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT artwork_added,artwork_removed,artwork_confirmed,artwork_rows,artwork_before,artwork_after,field_report,missing_db_fields,json_only_fields,cache_reused,http_attempt_no,empty_provider_fields FROM public.tmdb_authoritative_bulk_pilot_calls WHERE run_id=$1 AND target_index=1`, tmdbTop250RunID).Scan(&added, &removed, &confirmed, &artRows, &artBefore, &artAfter, &fieldReport, &missing, &jsonOnly, &cacheReused, &attempts, &emptyFields); err != nil {
 		t.Fatal(err)
+	}
+	if string(emptyFields) != "[]" {
+		t.Fatalf("valid nonempty detail reported provider empties: %s", emptyFields)
 	}
 	if added != 2 || removed != 1 || confirmed != 1 || artRows == 0 || len(artBefore) == 0 || len(artAfter) == 0 || cacheReused || attempts != 1 {
 		t.Fatalf("persisted artwork/report mismatch added=%d confirmed=%d artRows=%d before=%s after=%s cache=%v attempts=%d", added, confirmed, artRows, artBefore, artAfter, cacheReused, attempts)
@@ -166,6 +239,9 @@ func TestTMDBTop250PilotUsesWriterReportsPersistedArtworkAndResumes(t *testing.T
 	}
 	if len(unknown) != 1 || unknown[0] != "unknown_payload" {
 		t.Fatalf("JSON-only report=%s", jsonOnly)
+	}
+	if got := tmdbTop250JSONOnlyFields(map[string]json.RawMessage{"name": json.RawMessage(`"TV title"`), "episode_run_time": json.RawMessage(`[42]`)}); len(got) != 0 {
+		t.Fatalf("TV aliases misclassified as JSON-only: %v", got)
 	}
 	var cachedAttempt *int
 	if err := pool.QueryRow(ctx, `SELECT cache_reused,http_attempt_no FROM public.tmdb_authoritative_bulk_pilot_calls WHERE run_id=$1 AND target_index=2`, tmdbTop250RunID).Scan(&cacheReused, &cachedAttempt); err != nil || !cacheReused || cachedAttempt != nil {

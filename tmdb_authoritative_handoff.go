@@ -110,6 +110,12 @@ AND endpoint=$5 AND locale=$6 AND scope_key=$7`, scope.EntityKind, scope.TMDBID,
 		writeCatalogueError(w, http.StatusServiceUnavailable, "catalogue unavailable")
 		return true
 	}
+	if scope.EntityKind == "movie" || scope.EntityKind == "tv" {
+		if err := s.overlayTMDBCanonicalEmptyValues(r.Context(), scope, document); err != nil {
+			writeCatalogueError(w, http.StatusServiceUnavailable, "catalogue unavailable")
+			return true
+		}
+	}
 	if err := s.hydrateTMDBArtworkPaths(r.Context(), scope, document, extrasAsked(r.URL.Query())["images"]); err != nil {
 		if s.log != nil {
 			s.log.Error("authoritative artwork read failed", "kind", scope.EntityKind, "id", scope.TMDBID, "err", err)
@@ -128,6 +134,141 @@ AND endpoint=$5 AND locale=$6 AND scope_key=$7`, scope.EntityKind, scope.TMDBID,
 	writeJSON(w, r, http.StatusOK, gz, hex.EncodeToString(sum[:]), 0, 0)
 	_ = fetchedAt // retained by the durable record for provenance and freshness ordering.
 	return true
+}
+
+func (s *server) overlayTMDBCanonicalEmptyValues(ctx context.Context, scope tmdbAuthorityScope, document map[string]json.RawMessage) error {
+	var raw []byte
+	if err := s.pool.QueryRow(ctx, `SELECT to_jsonb(t) FROM catalog.titles t WHERE kind=$1 AND tmdb_id=$2`, scope.EntityKind, scope.TMDBID).Scan(&raw); err != nil {
+		return err
+	}
+	var canonical map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &canonical); err != nil {
+		return err
+	}
+	for _, spec := range tmdbScalarSpecs {
+		responseField := spec.key
+		if scope.EntityKind == "tv" {
+			switch spec.key {
+			case "title":
+				responseField = "name"
+			case "original_title":
+				responseField = "original_name"
+			case "release_date":
+				responseField = "first_air_date"
+			case "runtime":
+				responseField = "episode_run_time"
+			}
+		}
+		providerValue, present := document[responseField]
+		if !present || !tmdbRawExplicitEmpty(providerValue) {
+			continue
+		}
+		canonicalValue := canonical[spec.column]
+		if len(canonicalValue) == 0 || tmdbRawExplicitEmpty(canonicalValue) {
+			continue
+		}
+		value, err := decodeCanonicalTMDBScalar(canonicalValue, spec.kind)
+		if err != nil {
+			return err
+		}
+		var encoded []byte
+		if scope.EntityKind == "tv" && spec.key == "runtime" {
+			encoded, err = json.Marshal([]any{value})
+		} else {
+			encoded, err = tmdbCanonicalResponseValue(value, spec.kind, providerValue)
+		}
+		if err != nil {
+			return err
+		}
+		document[responseField] = encoded
+	}
+	if linksRaw, ok := document["external_ids"]; ok {
+		var links map[string]json.RawMessage
+		if json.Unmarshal(linksRaw, &links) == nil {
+			for _, field := range []string{"imdb_id", "tvdb_id"} {
+				value, present := links[field]
+				if !present || !tmdbRawExplicitEmpty(value) {
+					continue
+				}
+				if value := canonical[field]; len(value) != 0 && !tmdbRawExplicitEmpty(value) {
+					links[field] = value
+				}
+			}
+			if encoded, err := json.Marshal(links); err == nil {
+				document["external_ids"] = encoded
+			}
+		}
+	}
+	if value, ok := document["imdb_id"]; ok && tmdbRawExplicitEmpty(value) {
+		if canonicalID := canonical["imdb_id"]; len(canonicalID) != 0 && !tmdbRawExplicitEmpty(canonicalID) {
+			document["imdb_id"] = canonicalID
+		}
+	}
+	return nil
+}
+
+func tmdbRawExplicitEmpty(raw json.RawMessage) bool {
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return true
+	}
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return false
+	}
+	switch normalized := value.(type) {
+	case string:
+		return strings.TrimSpace(normalized) == ""
+	case []any:
+		return len(normalized) == 0
+	case map[string]any:
+		for _, key := range []string{"keywords", "results"} {
+			if values, ok := normalized[key].([]any); ok && len(values) == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func tmdbCanonicalResponseValue(value any, kind string, providerValue json.RawMessage) ([]byte, error) {
+	if kind == "named_array" || kind == "language_array" || kind == "keywords" {
+		values, ok := value.([]string)
+		if !ok {
+			return nil, fmt.Errorf("invalid canonical TMDB array")
+		}
+		key := "name"
+		if kind == "language_array" {
+			key = "iso_639_1"
+		}
+		items := make([]map[string]string, 0, len(values))
+		for _, item := range values {
+			items = append(items, map[string]string{key: item})
+		}
+		if kind == "keywords" {
+			var section map[string]json.RawMessage
+			if json.Unmarshal(providerValue, &section) == nil {
+				resultKey := "keywords"
+				if _, ok := section[resultKey]; !ok {
+					resultKey = "results"
+				}
+				section[resultKey], _ = json.Marshal(items)
+				return json.Marshal(section)
+			}
+		}
+		return json.Marshal(items)
+	}
+	return json.Marshal(value)
+}
+
+func decodeCanonicalTMDBScalar(raw json.RawMessage, kind string) (any, error) {
+	if kind == "named_array" || kind == "language_array" || kind == "keywords" {
+		var values []string
+		if err := json.Unmarshal(raw, &values); err != nil {
+			return nil, err
+		}
+		return values, nil
+	}
+	return decodeTMDBScalar(raw, kind)
 }
 
 func (s *server) hydrateTMDBArtworkPaths(ctx context.Context, scope tmdbAuthorityScope, document map[string]json.RawMessage, includeAlternatives bool) error {
@@ -161,7 +302,7 @@ ORDER BY role,preferred DESC,observed_at DESC,path`, entity, id, season, episode
 	rows.Close()
 	rootKeys := map[string]string{"poster": "poster_path", "backdrop": "backdrop_path", "still": "still_path", "profile": "profile_path"}
 	for role, key := range rootKeys {
-		if _, present := document[key]; present || len(assets[role]) == 0 {
+		if value, present := document[key]; present && !tmdbRawExplicitEmpty(value) || len(assets[role]) == 0 {
 			continue
 		}
 		for _, a := range assets[role] {

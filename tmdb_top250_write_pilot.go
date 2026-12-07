@@ -20,7 +20,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const tmdbTop250RunID = "genometa-tmdb-top250x250-20261207-v1"
+const tmdbTop250RunID = "genometa-tmdb-top250x250-20261207-v2"
+const tmdbTop250CohortSourceRunID = "genometa-tmdb-top250x250-20261207-v1"
 
 type tmdbTop250Target struct {
 	Index      int    `json:"index"`
@@ -30,15 +31,16 @@ type tmdbTop250Target struct {
 }
 
 type tmdbTop250Field struct {
-	Name   string          `json:"name"`
-	Class  string          `json:"class"`
-	Before json.RawMessage `json:"before"`
-	After  json.RawMessage `json:"after"`
+	Name          string          `json:"name"`
+	Class         string          `json:"class"`
+	Before        json.RawMessage `json:"before"`
+	After         json.RawMessage `json:"after"`
+	ProviderValue json.RawMessage `json:"provider_value"`
 }
 
 var tmdbTop250PilotDDL = []string{
 	`CREATE TABLE IF NOT EXISTS public.tmdb_authoritative_bulk_pilot_runs (
- run_id text PRIMARY KEY CHECK (run_id='genometa-tmdb-top250x250-20261207-v1'),
+ run_id text PRIMARY KEY CHECK (run_id IN ('genometa-tmdb-top250x250-20261207-v1','genometa-tmdb-top250x250-20261207-v2')),
  status text NOT NULL CHECK (status IN ('running','paused_auth','paused_throttle','complete','complete_with_errors')),
  selected_targets jsonb NOT NULL CHECK (jsonb_typeof(selected_targets)='array'),
  cohort_sha256 text NOT NULL CHECK (cohort_sha256 ~ '^[0-9a-f]{64}$'),
@@ -46,6 +48,8 @@ var tmdbTop250PilotDDL = []string{
  reserved_attempts integer NOT NULL DEFAULT 0 CHECK (reserved_attempts BETWEEN 0 AND 500),
  started_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz
 )`,
+	`ALTER TABLE public.tmdb_authoritative_bulk_pilot_runs DROP CONSTRAINT IF EXISTS tmdb_authoritative_bulk_pilot_runs_run_id_check`,
+	`ALTER TABLE public.tmdb_authoritative_bulk_pilot_runs ADD CONSTRAINT tmdb_authoritative_bulk_pilot_runs_run_id_check CHECK (run_id IN ('genometa-tmdb-top250x250-20261207-v1','genometa-tmdb-top250x250-20261207-v2'))`,
 	`CREATE TABLE IF NOT EXISTS public.tmdb_authoritative_bulk_pilot_calls (
  run_id text NOT NULL REFERENCES public.tmdb_authoritative_bulk_pilot_runs(run_id),
  target_index integer NOT NULL CHECK (target_index BETWEEN 1 AND 500),
@@ -62,6 +66,7 @@ var tmdbTop250PilotDDL = []string{
  canonical_before jsonb, canonical_after jsonb,
  field_report jsonb NOT NULL DEFAULT '[]'::jsonb,
  missing_db_fields jsonb NOT NULL DEFAULT '[]'::jsonb,
+ empty_provider_fields jsonb NOT NULL DEFAULT '[]'::jsonb,
  json_only_fields jsonb NOT NULL DEFAULT '[]'::jsonb,
  section_state jsonb NOT NULL DEFAULT '{}'::jsonb,
  artwork_paths jsonb NOT NULL DEFAULT '{}'::jsonb,
@@ -81,6 +86,7 @@ var tmdbTop250PilotDDL = []string{
 	`ALTER TABLE public.tmdb_authoritative_bulk_pilot_calls ADD COLUMN IF NOT EXISTS artwork_added integer NOT NULL DEFAULT 0`,
 	`ALTER TABLE public.tmdb_authoritative_bulk_pilot_calls ADD COLUMN IF NOT EXISTS artwork_removed integer NOT NULL DEFAULT 0`,
 	`ALTER TABLE public.tmdb_authoritative_bulk_pilot_calls ADD COLUMN IF NOT EXISTS artwork_confirmed integer NOT NULL DEFAULT 0`,
+	`ALTER TABLE public.tmdb_authoritative_bulk_pilot_calls ADD COLUMN IF NOT EXISTS empty_provider_fields jsonb NOT NULL DEFAULT '[]'::jsonb`,
 }
 
 func runTMDBTop250WritePilotCLI(ctx context.Context) error {
@@ -245,11 +251,17 @@ func prepareTMDBTop250Run(ctx context.Context, pool *pgxpool.Pool, resume bool) 
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, "", err
 	}
-	rows, err := tx.Query(ctx, `WITH ranked AS (
- SELECT t.kind,t.tmdb_id,to_jsonb(t) AS row_image,
- row_number() OVER(PARTITION BY t.kind ORDER BY t.popularity DESC NULLS LAST,t.tmdb_id ASC) AS n
- FROM catalog.titles t WHERE t.kind IN ('movie','tv') AND t.tmdb_id>0
-	) SELECT kind,tmdb_id,n,row_image FROM ranked WHERE n<=250 ORDER BY kind,n`)
+	var sourceCount, sourceMovies, sourceTV int
+	if err := tx.QueryRow(ctx, `SELECT count(*),count(*) FILTER(WHERE entity_kind='movie'),count(*) FILTER(WHERE entity_kind='tv') FROM public.tmdb_authoritative_bulk_pilot_calls WHERE run_id=$1`, tmdbTop250CohortSourceRunID).Scan(&sourceCount, &sourceMovies, &sourceTV); err != nil {
+		return nil, "", err
+	}
+	if sourceCount != 500 || sourceMovies != 250 || sourceTV != 250 {
+		return nil, "", fmt.Errorf("original typed cohort is incomplete")
+	}
+	rows, err := tx.Query(ctx, `SELECT c.entity_kind,c.tmdb_id,c.target_index,to_jsonb(t)
+FROM public.tmdb_authoritative_bulk_pilot_calls c
+JOIN catalog.titles t ON t.kind=c.entity_kind AND t.tmdb_id=c.tmdb_id
+WHERE c.run_id=$1 ORDER BY c.target_index`, tmdbTop250CohortSourceRunID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -276,10 +288,12 @@ func prepareTMDBTop250Run(ctx context.Context, pool *pgxpool.Pool, resume bool) 
 	}
 	rows.Close()
 	if len(targets) != 500 {
-		return nil, "", fmt.Errorf("top-250 selection returned %d rows", len(targets))
+		return nil, "", fmt.Errorf("original typed cohort has missing canonical rows")
 	}
 	for i := range targets {
-		targets[i].Index = i + 1
+		if targets[i].Index != i+1 {
+			return nil, "", fmt.Errorf("original typed cohort indexes are not contiguous")
+		}
 	}
 	selected, _ := json.Marshal(targets)
 	sum := sha256.Sum256(selected)
@@ -498,7 +512,8 @@ func (s *server) writeTMDBTop250Result(ctx context.Context, pool *pgxpool.Pool, 
 	if !merged.Changed && !merged.ArtworkChanged {
 		status = "confirmed"
 	}
-	if _, err := tx.Exec(ctx, `UPDATE public.tmdb_authoritative_bulk_pilot_calls SET status=$3,http_status=200,http_attempt_no=NULLIF($4,0),fetched_at=$5,response_sha256=$6,observation_outcome=$7,canonical_before=$8::jsonb,canonical_after=$9::jsonb,field_report=$10::jsonb,missing_db_fields=$11::jsonb,json_only_fields=$12::jsonb,section_state=$13::jsonb,artwork_paths=$14::jsonb,artwork_rows=$15,artwork_changed=$16,cache_reused=$17,artwork_before=$18::jsonb,artwork_after=$19::jsonb,artwork_added=$20,artwork_removed=$21,artwork_confirmed=$22,completed_at=now() WHERE run_id=$1 AND target_index=$2 AND status IN ('pending','reserved')`, tmdbTop250RunID, t.Index, status, attempt, fetchedAt, merged.ResponseHash, top250ObservationOutcome(merged), string(beforeJSON), string(afterJSON), string(fieldJSON), string(missingJSON), string(unknownJSON), string(sectionJSON), string(pathsJSON), merged.ArtworkRows, merged.ArtworkChanged, cacheUsed, string(artBeforeJSON), string(artAfterJSON), artAdded, artRemoved, artConfirmed); err != nil {
+	emptyFieldsJSON, _ := json.Marshal(tmdbTop250EmptyProviderFields(t.Kind, root))
+	if _, err := tx.Exec(ctx, `UPDATE public.tmdb_authoritative_bulk_pilot_calls SET status=$3,http_status=200,http_attempt_no=NULLIF($4,0),fetched_at=$5,response_sha256=$6,observation_outcome=$7,canonical_before=$8::jsonb,canonical_after=$9::jsonb,field_report=$10::jsonb,missing_db_fields=$11::jsonb,json_only_fields=$12::jsonb,section_state=$13::jsonb,artwork_paths=$14::jsonb,artwork_rows=$15,artwork_changed=$16,cache_reused=$17,artwork_before=$18::jsonb,artwork_after=$19::jsonb,artwork_added=$20,artwork_removed=$21,artwork_confirmed=$22,empty_provider_fields=$23::jsonb,completed_at=now() WHERE run_id=$1 AND target_index=$2 AND status IN ('pending','reserved')`, tmdbTop250RunID, t.Index, status, attempt, fetchedAt, merged.ResponseHash, top250ObservationOutcome(merged), string(beforeJSON), string(afterJSON), string(fieldJSON), string(missingJSON), string(unknownJSON), string(sectionJSON), string(pathsJSON), merged.ArtworkRows, merged.ArtworkChanged, cacheUsed, string(artBeforeJSON), string(artAfterJSON), artAdded, artRemoved, artConfirmed, string(emptyFieldsJSON)); err != nil {
 		return "error", fmt.Errorf("persist observation report: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -510,7 +525,7 @@ func (s *server) writeTMDBTop250Result(ctx context.Context, pool *pgxpool.Pool, 
 func tmdbTop250ArtworkSnapshot(ctx context.Context, tx pgx.Tx, scope tmdbAuthorityScope) ([]map[string]any, error) {
 	prefix := tmdbArtworkSource(scope, "")
 	rootPrefix := scope.Endpoint + "|" + scope.Locale + "|" + scope.ScopeKey + "|"
-	rows, err := tx.Query(ctx, `SELECT jsonb_build_object('kind',entity_kind,'id',tmdb_id,'season',season_number,'episode',episode_number,'role',role,'path',path,'language',language,'scope',source_scope) FROM catalog.tmdb_artwork_paths WHERE source_scope LIKE $1 OR source_scope LIKE $2 ORDER BY entity_kind,tmdb_id,season_number,episode_number,role,language,path`, prefix+"%", rootPrefix+"%")
+	rows, err := tx.Query(ctx, `SELECT jsonb_build_object('kind',entity_kind,'id',tmdb_id,'season',season_number,'episode',episode_number,'role',role,'path',path,'language',language,'scope',source_scope) FROM catalog.tmdb_artwork_paths WHERE source_scope LIKE $1 OR (entity_kind=$2 AND tmdb_id=$3 AND source_scope LIKE $4) ORDER BY entity_kind,tmdb_id,season_number,episode_number,role,language,path`, prefix+"%", scope.EntityKind, scope.TMDBID, rootPrefix+"%")
 	if err != nil {
 		return nil, err
 	}
@@ -581,9 +596,12 @@ func tmdbTop250ClassifyFields(kind string, root map[string]json.RawMessage, befo
 	for _, name := range tmdbPilotAssertedFields(root) {
 		col := tmdbPilotColumn(name)
 		b, a := before[col], after[col]
+		provider := tmdbTop250ProviderValue(kind, name, root)
 		class := "confirmed"
 		if identityConflict && (name == "imdb_id" || name == "tvdb_id") {
 			class = "identity_conflict_returned_only"
+		} else if tmdbTop250ProviderEmpty(provider) {
+			class = "provider_empty"
 		} else if pilotJSONEmpty(b) && !pilotJSONEmpty(a) {
 			class = "populated"
 		} else if !pilotJSONEmpty(b) && pilotJSONEmpty(a) {
@@ -591,9 +609,45 @@ func tmdbTop250ClassifyFields(kind string, root map[string]json.RawMessage, befo
 		} else if string(b) != string(a) {
 			class = "authoritative_changed"
 		}
-		fields = append(fields, tmdbTop250Field{Name: name, Class: class, Before: b, After: a})
+		fields = append(fields, tmdbTop250Field{Name: name, Class: class, Before: b, After: a, ProviderValue: provider})
 	}
 	return fields
+}
+
+func tmdbTop250EmptyProviderFields(kind string, root map[string]json.RawMessage) []string {
+	fields := []string{}
+	for _, name := range tmdbPilotAssertedFields(root) {
+		if tmdbTop250ProviderEmpty(tmdbTop250ProviderValue(kind, name, root)) {
+			fields = append(fields, name)
+		}
+	}
+	return fields
+}
+
+func tmdbTop250ProviderValue(kind, name string, root map[string]json.RawMessage) json.RawMessage {
+	if name == "imdb_id" || name == "tvdb_id" {
+		var ids map[string]json.RawMessage
+		_ = json.Unmarshal(root["external_ids"], &ids)
+		return ids[name]
+	}
+	key := name
+	if kind == "tv" {
+		switch name {
+		case "title":
+			key = "name"
+		case "original_title":
+			key = "original_name"
+		case "release_date":
+			key = "first_air_date"
+		case "runtime":
+			key = "episode_run_time"
+		}
+	}
+	return root[key]
+}
+
+func tmdbTop250ProviderEmpty(raw json.RawMessage) bool {
+	return pilotJSONEmpty(raw)
 }
 
 func tmdbTop250MissingFields(kind string, after map[string]json.RawMessage) []string {
@@ -622,6 +676,9 @@ func tmdbTop250FieldApplicable(kind, key string) bool {
 }
 func tmdbTop250JSONOnlyFields(root map[string]json.RawMessage) []string {
 	known := map[string]bool{"id": true, "external_ids": true, "credits": true, "keywords": true, "images": true}
+	for _, alias := range []string{"name", "original_name", "first_air_date", "episode_run_time"} {
+		known[alias] = true
+	}
 	for _, s := range tmdbScalarSpecs {
 		known[s.key] = true
 	}

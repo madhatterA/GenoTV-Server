@@ -296,6 +296,11 @@ func applyTMDBAuthorityIdentities(ctx context.Context, tx pgx.Tx, scope tmdbAuth
 		}
 		disposition := "applied"
 		var prior any
+		// An explicit provider null is retained in the observation, but it does
+		// not erase an established external identifier.
+		if c.value == nil {
+			disposition = "cleared"
+		}
 		if c.field == "imdb_id" {
 			var oldID, oldSource pgtype.Text
 			var verified pgtype.Bool
@@ -305,7 +310,9 @@ func applyTMDBAuthorityIdentities(ctx context.Context, tx pgx.Tx, scope tmdbAuth
 			if oldID.Valid {
 				prior = oldID.String
 			}
-			if c.invalid {
+			if c.value == nil {
+				// Preserve canonical ID and its derived associations.
+			} else if c.invalid {
 				disposition = "conflict"
 			} else if c.value != nil {
 				candidate := c.value.(string)
@@ -409,7 +416,9 @@ func applyTMDBAuthorityIdentities(ctx context.Context, tx pgx.Tx, scope tmdbAuth
 			if old.Valid {
 				prior = old.Int32
 			}
-			if c.invalid {
+			if c.value == nil {
+				// Preserve canonical ID.
+			} else if c.invalid {
 				disposition = "conflict"
 			} else if c.value != nil {
 				var owned bool
@@ -427,7 +436,7 @@ func applyTMDBAuthorityIdentities(ctx context.Context, tx pgx.Tx, scope tmdbAuth
 					return changed, fields, conflict, ownersToSync, err
 				}
 				changed = changed || tag.RowsAffected() > 0
-			} else {
+			} else if disposition == "conflict" {
 				conflict = true
 			}
 		}
@@ -592,6 +601,7 @@ func applyTMDBAuthorityTitleFields(ctx context.Context, tx pgx.Tx, scope tmdbAut
 	cols := []string{}
 	args := []any{scope.EntityKind, scope.TMDBID}
 	fields := []string{}
+	canonicalFields := []string{}
 	for _, spec := range tmdbScalarSpecs {
 		value, ok := values[spec.column]
 		if !ok {
@@ -600,16 +610,20 @@ func applyTMDBAuthorityTitleFields(ctx context.Context, tx pgx.Tx, scope tmdbAut
 		if old, ok := state[spec.column]; ok && !fetchedAt.After(old) {
 			continue
 		}
+		fields = append(fields, spec.column)
+		if preserveTMDBExplicitEmpty(json.RawMessage(jsonValues[spec.column]), value) {
+			continue
+		}
 		cols = append(cols, fmt.Sprintf("%s=$%d", spec.column, len(args)+1))
 		args = append(args, value)
-		fields = append(fields, spec.column)
+		canonicalFields = append(canonicalFields, spec.column)
 	}
 	canonicalChanged := false
-	if len(fields) > 0 {
+	if len(canonicalFields) > 0 {
 		cols = append(cols, fmt.Sprintf("tmdb_api_fetched_at=GREATEST(COALESCE(tmdb_api_fetched_at,'-infinity'::timestamptz),$%d)", len(args)+1))
 		args = append(args, fetchedAt)
-		where := make([]string, len(fields))
-		for i, field := range fields {
+		where := make([]string, len(canonicalFields))
+		for i, field := range canonicalFields {
 			where[i] = field + " IS DISTINCT FROM $" + fmt.Sprint(i+3)
 		}
 		sql := `UPDATE catalog.titles SET ` + strings.Join(cols, ",") + ` WHERE kind=$1 AND tmdb_id=$2 AND (` + strings.Join(where, " OR ") + `)`
@@ -630,6 +644,20 @@ func applyTMDBAuthorityTitleFields(ctx context.Context, tx pgx.Tx, scope tmdbAut
 	}
 	sort.Strings(fields)
 	return canonicalChanged, fields, nil
+}
+
+func preserveTMDBExplicitEmpty(raw json.RawMessage, value any) bool {
+	if strings.TrimSpace(string(raw)) == "null" {
+		return true
+	}
+	switch normalized := value.(type) {
+	case string:
+		return strings.TrimSpace(normalized) == ""
+	case []string:
+		return len(normalized) == 0
+	default:
+		return false
+	}
 }
 
 func decodeTMDBScalar(raw json.RawMessage, kind string) (any, error) {
@@ -1032,6 +1060,9 @@ func reconcileTMDBArtwork(ctx context.Context, tx pgx.Tx, groups []tmdbArtworkGr
 	rows := 0
 	changed := false
 	for _, g := range groups {
+		if len(g.Paths) == 0 {
+			continue
+		}
 		var tag pgconn.CommandTag
 		var err error
 		if g.ClearScope {
