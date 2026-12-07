@@ -13,39 +13,52 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/sync/singleflight"
 	"golang.org/x/time/rate"
 )
 
 type tmdbClient struct {
 	http                *http.Client
+	pool                *pgxpool.Pool
 	token               string
 	base                string
-	user                *rate.Limiter // 30 req/s, burst 10
-	bg                  *rate.Limiter // 4 req/s, waits while user fetches use > 50%/s
-	bgSlow              atomic.Bool   // background limited to 1 req/s for 10 min after a 429
+	shared              *rate.Limiter // combined live + background attempts: 20 req/s, burst 1
+	user                *rate.Limiter // live fairness
+	bg                  *rate.Limiter // background fairness
 	userUse             atomic.Int64  // user fetches started this second
-	calls, errs, four29 atomic.Int64  // the 7.9 summary counters
+	cooldownUntil       atomic.Int64
+	consecutive429      atomic.Int64
+	pruneAttempts       atomic.Int64
+	calls, errs, four29 atomic.Int64 // the 7.9 summary counters
+	authBlocked         atomic.Bool
 	log                 *slog.Logger
 	sf                  singleflight.Group
 }
 
-func newTmdbClient(token, base string, log *slog.Logger) *tmdbClient {
-	return &tmdbClient{
-		http:  &http.Client{Timeout: 10 * time.Second},
-		token: token,
-		base:  base,
-		user:  rate.NewLimiter(30, 10),
-		bg:    rate.NewLimiter(4, 4),
-		log:   log,
+func newTmdbClient(token, base string, log *slog.Logger, pools ...*pgxpool.Pool) *tmdbClient {
+	c := &tmdbClient{
+		http:   &http.Client{Timeout: 10 * time.Second},
+		token:  token,
+		base:   base,
+		shared: rate.NewLimiter(20, 1),
+		user:   rate.NewLimiter(30, 10),
+		bg:     rate.NewLimiter(4, 4),
+		log:    log,
 	}
+	if len(pools) > 0 {
+		c.pool = pools[0]
+	}
+	return c
 }
 
 // tickUserUse resets the per-second user-fetch counter; main ticks it every second.
@@ -55,6 +68,39 @@ func (c *tmdbClient) wait(ctx context.Context, background bool) error {
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if c.pool != nil {
+			fingerprint := c.credentialFingerprint()
+			var blocked bool
+			var blockedFingerprint string
+			if err := c.pool.QueryRow(ctx, `SELECT blocked,credential_fingerprint FROM tmdb_provider_auth_status WHERE singleton=true`).Scan(&blocked, &blockedFingerprint); err != nil {
+				return err
+			}
+			if blocked && blockedFingerprint == fingerprint {
+				return fmt.Errorf("TMDB authentication blocked: status 401")
+			}
+			if blocked && blockedFingerprint != fingerprint {
+				if _, err := c.pool.Exec(ctx, `UPDATE tmdb_provider_auth_status SET blocked=false,status_code=NULL,blocked_at=NULL,credential_fingerprint=$1,updated_at=now() WHERE singleton=true`, fingerprint); err != nil {
+					return err
+				}
+			}
+			var durable time.Time
+			if err := c.pool.QueryRow(ctx, `SELECT cooldown_until FROM tmdb_provider_cooldown WHERE singleton=true`).Scan(&durable); err != nil {
+				return err
+			}
+			c.coolDownUntil(durable)
+		}
+		if c.pool == nil && c.authBlocked.Load() {
+			return fmt.Errorf("TMDB authentication blocked: status 401")
+		}
+		if delay := time.Until(time.Unix(0, c.cooldownUntil.Load())); delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
 		}
 		if background {
 			// 7.7: background jobs wait whenever user fetches used > 50%
@@ -67,14 +113,125 @@ func (c *tmdbClient) wait(ctx context.Context, background bool) error {
 					return ctx.Err()
 				}
 			}
-			lim := c.bg
-			if c.bgSlow.Load() {
-				lim = rate.NewLimiter(rate.Every(time.Second), 1)
+			if c.userUse.Load() > 0 {
+				select {
+				case <-time.After(25 * time.Millisecond):
+					continue
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
-			return lim.Wait(ctx)
+		} else {
+			c.userUse.Add(1)
+			if err := c.user.Wait(ctx); err != nil {
+				return err
+			}
 		}
-		c.userUse.Add(1)
-		return c.user.Wait(ctx)
+		if err := c.shared.Wait(ctx); err != nil {
+			return err
+		}
+		if time.Now().UnixNano() >= c.cooldownUntil.Load() {
+			if err := c.reserveSharedAttempt(ctx); err != nil {
+				return err
+			}
+			return nil
+		}
+	}
+}
+
+// reserveSharedAttempt is a fixed one-second database window shared by every
+// service instance; the local token bucket smooths requests within each process.
+func (c *tmdbClient) reserveSharedAttempt(ctx context.Context) error {
+	if c.pool == nil {
+		return nil
+	}
+	if c.pruneAttempts.Add(1)%100 == 0 {
+		if _, err := c.pool.Exec(ctx, `DELETE FROM tmdb_http_attempt_windows WHERE attempted_at<now()-interval '1 minute'`); err != nil {
+			c.log.Warn("tmdb request window prune failed", "err", err)
+		}
+	}
+	for {
+		tx, err := c.pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(749381204)`); err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		var attempts int
+		var oldest *time.Time
+		err = tx.QueryRow(ctx, `SELECT count(*),min(attempted_at) FROM tmdb_http_attempt_windows WHERE attempted_at>clock_timestamp()-interval '1 second'`).Scan(&attempts, &oldest)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		if attempts < 20 {
+			if _, err = tx.Exec(ctx, `INSERT INTO tmdb_http_attempt_windows DEFAULT VALUES`); err != nil {
+				_ = tx.Rollback(ctx)
+				return err
+			}
+			return tx.Commit(ctx)
+		}
+		_ = tx.Rollback(ctx)
+		delay := 25 * time.Millisecond
+		if oldest != nil && time.Until(oldest.Add(time.Second)) > delay {
+			delay = time.Until(oldest.Add(time.Second))
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
+	}
+}
+
+func retryAfterDelay(value string, failures int64, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if seconds, err := strconv.Atoi(value); err == nil && seconds >= 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if value != "" {
+		if when, err := http.ParseTime(value); err == nil {
+			if delay := when.Sub(now); delay > 0 {
+				return delay
+			}
+			return 0
+		}
+	}
+	if failures < 1 {
+		failures = 1
+	}
+	if failures > 8 {
+		failures = 8
+	}
+	base := time.Second * time.Duration(1<<(failures-1))
+	return base * time.Duration(75+rand.Intn(51)) / 100
+}
+
+func (c *tmdbClient) coolDownUntil(when time.Time) {
+	until := when.UnixNano()
+	for old := c.cooldownUntil.Load(); old < until; old = c.cooldownUntil.Load() {
+		if c.cooldownUntil.CompareAndSwap(old, until) {
+			return
+		}
+	}
+}
+
+func (c *tmdbClient) coolDown(ctx context.Context, delay time.Duration) {
+	until := time.Now().Add(delay).UnixNano()
+	for old := c.cooldownUntil.Load(); old < until; old = c.cooldownUntil.Load() {
+		if c.cooldownUntil.CompareAndSwap(old, until) {
+			break
+		}
+	}
+	if c.pool != nil {
+		_, err := c.pool.Exec(ctx, `INSERT INTO tmdb_provider_cooldown(singleton,cooldown_until,updated_at) VALUES(true,clock_timestamp()+$1::bigint*interval '1 millisecond',now()) ON CONFLICT(singleton) DO UPDATE SET cooldown_until=GREATEST(tmdb_provider_cooldown.cooldown_until,EXCLUDED.cooldown_until),updated_at=now()`, delay.Milliseconds())
+		if err != nil {
+			c.log.Warn("durable TMDB cooldown update failed", "err", err)
+		}
 	}
 }
 
@@ -89,6 +246,32 @@ var errUpstream = fmt.Errorf("tmdb upstream failed")
 var errPopulationDisabled = fmt.Errorf("background metadata population is disabled")
 
 func populationEnabled() bool { return getenv("POPULATION", "off") == "on" }
+
+func (s *server) tmdbCatalogueEnabled() bool {
+	return getenv("TMDB_CATALOGUE_SCHEDULING", "off") == "on" &&
+		getenv("TMDB_CATALOGUE_RECONCILIATION", "off") == "on" &&
+		getenv("TMDB_CATALOGUE_WRITES", "off") == "on"
+}
+
+func validateCatalogueSettings() error {
+	values := map[string]string{
+		"TMDB_CATALOGUE_SCHEDULING":     getenv("TMDB_CATALOGUE_SCHEDULING", "off"),
+		"TMDB_CATALOGUE_RECONCILIATION": getenv("TMDB_CATALOGUE_RECONCILIATION", "off"),
+		"TMDB_CATALOGUE_WRITES":         getenv("TMDB_CATALOGUE_WRITES", "off"),
+	}
+	for name, value := range values {
+		if value != "on" && value != "off" {
+			return fmt.Errorf("%s must be on or off", name)
+		}
+	}
+	if values["TMDB_CATALOGUE_RECONCILIATION"] == "on" && values["TMDB_CATALOGUE_SCHEDULING"] != "on" {
+		return fmt.Errorf("TMDB catalogue reconciliation requires scheduling")
+	}
+	if values["TMDB_CATALOGUE_WRITES"] == "on" && values["TMDB_CATALOGUE_RECONCILIATION"] != "on" {
+		return fmt.Errorf("TMDB catalogue writes require reconciliation")
+	}
+	return nil
+}
 
 // A v3 credential rides in the upstream URL, and Go's transport errors quote
 // the whole URL — every error we return or log is scrubbed of it.
@@ -120,7 +303,13 @@ func (c *tmdbClient) fetchOne(ctx context.Context, key, path string, q url.Value
 		ask.Set(k, v)
 	}
 	if isTitlePath(path) {
-		ask.Set("append_to_response", "external_ids,credits,keywords")
+		profile := []string{"external_ids", "credits", "keywords"}
+		for _, requested := range strings.Split(q.Get("append_to_response"), ",") {
+			if requested == "images" {
+				profile = append(profile, "images")
+			}
+		}
+		ask.Set("append_to_response", strings.Join(profile, ","))
 	}
 	// 7.7 sends the v4 read token as a bearer; a v3-style 32-hex API key works
 	// too, as TMDB's ?api_key= (both are read credentials for the same API).
@@ -145,40 +334,71 @@ func (c *tmdbClient) fetchOne(ctx context.Context, key, path string, q url.Value
 		return nil, fmt.Errorf("%w: %s", errUpstream, scrub(err.Error()))
 	}
 	defer res.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
+	const maxTMDBBody = 8 << 20
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxTMDBBody+1))
 	if err != nil {
 		c.errs.Add(1)
 		return nil, fmt.Errorf("%w: %s", errUpstream, scrub(err.Error()))
 	}
+	if len(body) > maxTMDBBody {
+		c.errs.Add(1)
+		return nil, fmt.Errorf("%w: response body exceeds limit", errUpstream)
+	}
 	switch {
 	case res.StatusCode == http.StatusOK:
+		c.consecutive429.Store(0)
 		gz := gzipBytes(body)
 		sum := sha256.Sum256(gz)
 		return &fetched{status: 200, body: gz, etag: hex.EncodeToString(sum[:]), kind: kind}, nil
 	case res.StatusCode == http.StatusNotFound:
+		c.consecutive429.Store(0)
 		gz := gzipBytes([]byte(`{}`))
 		sum := sha256.Sum256(gz)
 		return &fetched{status: 404, body: gz, etag: hex.EncodeToString(sum[:]), kind: kind}, nil
 	case res.StatusCode == http.StatusTooManyRequests:
 		c.four29.Add(1)
-		c.bgSlow.Store(true)
-		time.AfterFunc(10*time.Minute, func() { c.bgSlow.Store(false) })
-		c.log.Warn("tmdb 429; background limiter at 1 req/s for 10 min", "key", key,
-			"retry_after", res.Header.Get("Retry-After"))
+		failures := c.consecutive429.Add(1)
+		delay := retryAfterDelay(res.Header.Get("Retry-After"), failures, time.Now())
+		c.coolDown(ctx, delay)
+		c.log.Warn("tmdb 429; shared live/background cooldown applied", "key", key, "retry_after", res.Header.Get("Retry-After"), "cooldown", delay)
 		return nil, errUpstream
+	case res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden:
+		c.blockAuthentication(ctx, res.StatusCode)
+		return nil, fmt.Errorf("%w: status %d", errUpstream, res.StatusCode)
 	default:
 		return nil, fmt.Errorf("%w: status %d", errUpstream, res.StatusCode)
 	}
 }
 
+func (c *tmdbClient) credentialFingerprint() string {
+	sum := sha256.Sum256([]byte(c.token))
+	return hex.EncodeToString(sum[:])
+}
+
+func (c *tmdbClient) blockAuthentication(ctx context.Context, status int) {
+	c.authBlocked.Store(true)
+	if c.pool == nil {
+		return
+	}
+	_, _ = c.pool.Exec(ctx, `INSERT INTO tmdb_provider_auth_status(singleton,blocked,credential_fingerprint,status_code,blocked_at,updated_at) VALUES(true,true,$1,$2,now(),now()) ON CONFLICT(singleton) DO UPDATE SET blocked=true,credential_fingerprint=EXCLUDED.credential_fingerprint,status_code=EXCLUDED.status_code,blocked_at=now(),updated_at=now()`, c.credentialFingerprint(), status)
+}
+
 // fetchSingle deduplicates concurrent misses on one key (7.4 step 4:
 // 100 users asking at once = 1 TMDB call), stores the row and returns it.
 func (s *server) fetchSingle(ctx context.Context, key, path string, q url.Values, kind string, background bool) (*storedResponse, error) {
-	if !populationEnabled() && background {
+	return s.fetchSingleWithRefresh(ctx, key, path, q, kind, background, false)
+}
+
+func (s *server) fetchSingleForce(ctx context.Context, key, path string, q url.Values, kind string, background bool) (*storedResponse, error) {
+	return s.fetchSingleWithRefresh(ctx, key, path, q, kind, background, true)
+}
+
+func (s *server) fetchSingleWithRefresh(ctx context.Context, key, path string, q url.Values, kind string, background, force bool) (*storedResponse, error) {
+	if !populationEnabled() && background && !s.tmdbCatalogueEnabled() {
 		return nil, errPopulationDisabled
 	}
 	v, err, _ := s.tmdb.sf.Do(key, func() (any, error) {
-		if existing, err := s.store.get(ctx, key); err == nil && existing != nil && existing.fresh.After(time.Now()) {
+		if existing, err := s.store.get(ctx, key); err == nil && existing != nil && existing.fresh.After(time.Now()) && !force {
 			return existing, nil // another goroutine refreshed it while we waited
 		}
 		f, err := s.tmdb.fetchOne(ctx, key, path, q, kind, background)
@@ -187,7 +407,7 @@ func (s *server) fetchSingle(ctx context.Context, key, path string, q url.Values
 		}
 		fresh := time.Now().Add(freshnessFor(path, kind, f))
 		result := &storedResponse{status: f.status, body: f.body, etag: f.etag, fresh: fresh, fetchedAt: time.Now(), kind: f.kind}
-		if !populationEnabled() {
+		if !populationEnabled() && !s.tmdbCatalogueEnabled() {
 			return result, nil
 		}
 		_, id := pathTmdbID(path)
@@ -197,12 +417,26 @@ func (s *server) fetchSingle(ctx context.Context, key, path string, q url.Values
 		}); err != nil {
 			return nil, err
 		}
+		// Use the timestamp committed with the durable cache row so cache replay
+		// hands off the original provider observation time, not a local estimate.
+		if _, durable := s.store.(*pgStore); durable {
+			if persisted, err := s.store.get(ctx, key); err != nil {
+				return nil, err
+			} else if persisted != nil {
+				result.fetchedAt = persisted.fetchedAt
+			}
+		}
 		return result, nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	res, _ := v.(*storedResponse)
+	if res != nil {
+		if err := s.enqueueTMDBAuthoritativeResponse(ctx, path, q, res); err != nil {
+			return nil, err
+		}
+	}
 	return res, nil
 }
 
@@ -259,7 +493,7 @@ func serveVariant(gz []byte, asked map[string]bool) (body []byte, etag string) {
 		raw := sha256.Sum256(gz)
 		return gz, hex.EncodeToString(raw[:])
 	}
-	for _, k := range []string{"external_ids", "credits", "keywords"} {
+	for _, k := range []string{"external_ids", "credits", "keywords", "images"} {
 		if !asked[k] {
 			delete(j, k)
 		}

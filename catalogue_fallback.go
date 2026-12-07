@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -16,6 +19,44 @@ var catalogueSeasonPath = regexp.MustCompile(`^tv/(\d+)/season/(\d+)$`)
 var catalogueEpisodePath = regexp.MustCompile(`^tv/(\d+)/season/(\d+)/episode/(\d+)$`)
 var catalogueTitlePath = regexp.MustCompile(`^(movie|tv)/(\d+)$`)
 var catalogueGenreListPath = regexp.MustCompile(`^genre/(movie|tv)/list$`)
+
+func (s *server) currentCatalogueIMDbRating(ctx context.Context, kind string, id int) *float64 {
+	if s.pool == nil {
+		return nil
+	}
+	var rating *float64
+	err := s.pool.QueryRow(ctx, `SELECT round(m.imdb_rating::numeric,1)::double precision
+		FROM catalog.titles t JOIN public.media_search_catalog m
+		ON m.media_type=t.kind AND m.tmdb_id=t.tmdb_id
+		AND m.media_uid=t.kind||'_'||t.tmdb_id
+		AND m.imdb_id IS NOT DISTINCT FROM t.imdb_id
+		WHERE t.kind=$1 AND t.tmdb_id=$2`, kind, id).Scan(&rating)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) && s.log != nil {
+		s.log.Warn("catalogue IMDb rating projection lookup failed", "kind", kind, "id", id, "err", err)
+	}
+	return rating
+}
+
+func withCatalogueIMDbRating(gz []byte, rating *float64) ([]byte, string) {
+	body := decodeBody(gunzipBytes(gz))
+	if body == nil {
+		sum := sha256.Sum256(gz)
+		return gz, hex.EncodeToString(sum[:])
+	}
+	if rating == nil {
+		delete(body, "imdb_rating")
+	} else {
+		body["imdb_rating"] = *rating
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		sum := sha256.Sum256(gz)
+		return gz, hex.EncodeToString(sum[:])
+	}
+	updated := gzipBytes(raw)
+	sum := sha256.Sum256(updated)
+	return updated, hex.EncodeToString(sum[:])
+}
 
 // serveCatalogueDatabaseFallback serves only fields already present in the
 // first-party title and IMDb episode tables. Missing TMDB-only fields stay absent.
@@ -51,6 +92,7 @@ func (s *server) serveCatalogueTitle(w http.ResponseWriter, r *http.Request, kin
 	var networks, creators, directors, writers, castNames []string
 	var budget, revenue *int64
 	var popularity, rating *float64
+	var imdbRating *float64
 	var votes, runtime, seasons, episodes *int
 	var inProduction, adult *bool
 	err = s.pool.QueryRow(r.Context(), `SELECT COALESCE(t.title,''), COALESCE(t.original_title,''),
@@ -64,16 +106,17 @@ func (s *server) serveCatalogueTitle(w http.ResponseWriter, r *http.Request, kin
 		t.number_of_episodes, t.tmdb_votes, m.poster_path,
 		(SELECT i.path FROM catalog.image_links i WHERE i.kind=t.kind AND i.tmdb_id=t.tmdb_id
 		 AND i.role='backdrop' ORDER BY i.rank LIMIT 1), t.popularity, t.tmdb_rating,
-		t.runtime, t.number_of_seasons
+		t.runtime, t.number_of_seasons, round(m.imdb_rating::numeric,1)::double precision
 		FROM catalog.titles t LEFT JOIN public.media_search_catalog m
 		ON m.media_type=t.kind AND m.tmdb_id=t.tmdb_id
+		AND m.imdb_id IS NOT DISTINCT FROM t.imdb_id
 		WHERE t.kind=$1 AND t.tmdb_id=$2`, kind, id).Scan(
 		&title, &originalTitle, &language, &overview, &imdbID, &tvdbID, &releaseDate,
 		&lastAirDate, &genres, &keywords, &productionCompanies, &productionCountries,
 		&spokenLanguages, &networks, &creators, &directors, &writers, &castNames,
 		&status, &typeName, &tagline, &homepage,
 		&budget, &revenue, &adult, &inProduction, &episodes, &votes, &posterPath,
-		&backdropPath, &popularity, &rating, &runtime, &seasons,
+		&backdropPath, &popularity, &rating, &runtime, &seasons, &imdbRating,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -89,6 +132,12 @@ func (s *server) serveCatalogueTitle(w http.ResponseWriter, r *http.Request, kin
 		"id": id, "original_language": language,
 		"overview": overview, "genres": catalogueGenreDetails(genres, kind),
 		"production_countries": productionCountryDetails(productionCountries),
+	}
+	if imdbRating != nil {
+		body["imdb_rating"] = *imdbRating
+	}
+	if imdbRating != nil {
+		body["imdb_rating"] = *imdbRating
 	}
 	externalIDs := map[string]any{}
 	if imdbID != "" {

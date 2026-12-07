@@ -33,6 +33,10 @@ var seedLists = []struct {
 
 func (s *server) runJobs(ctx context.Context) {
 	tick(ctx, time.Minute, s.flushHits)
+	tick(ctx, time.Second, s.processTMDBCatalogueBatch)
+	tick(ctx, time.Second, s.processTMDBAuthoritativeResponse)
+	tick(ctx, time.Second, s.processTMDBAuthoritativeFetch)
+	tick(ctx, time.Second, s.processTMDBIdentityResolution)
 	tick(ctx, 10*time.Minute, func(ctx context.Context) {
 		s.refreshStale(ctx)
 		s.omdbTopUp(ctx)

@@ -1,0 +1,816 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+var tmdbEpisodeResponsePath = regexp.MustCompile(`^tv/(\d+)/season/(\d+)/episode/(\d+)$`)
+
+func isTMDBAuthenticationFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := err.Error()
+	return strings.Contains(message, "status 401") || strings.Contains(message, "status 403")
+}
+
+func tmdbAuthorityRequestScope(path string, q url.Values) (tmdbAuthorityScope, bool) {
+	locale := q.Get("language")
+	if locale == "" {
+		locale = "en-US"
+	}
+	scopeKey := url.Values{}
+	for k, values := range q {
+		if k == "language" || k == "api_key" || k == "append_to_response" || len(values) == 0 {
+			continue
+		}
+		scopeKey.Set(k, values[0])
+	}
+	if reMovie.MatchString(path) || reTv.MatchString(path) {
+		kind, id := pathTmdbID(path)
+		profile := "external_ids,credits,keywords"
+		if strings.Contains(","+q.Get("append_to_response")+",", ",images,") {
+			profile += ",images"
+		}
+		scopeKey.Set("append_to_response", profile)
+		return tmdbAuthorityScope{EntityKind: kind, TMDBID: int64(id), SeasonNumber: -1, EpisodeNumber: -1, Endpoint: kind, Locale: locale, ScopeKey: scopeKey.Encode()}, true
+	}
+	if m := reSeason.FindStringSubmatch(path); m != nil {
+		id, _ := strconv.ParseInt(m[1], 10, 64)
+		season, _ := strconv.Atoi(m[2])
+		if profile := q.Get("append_to_response"); profile != "" {
+			scopeKey.Set("append_to_response", profile)
+		}
+		return tmdbAuthorityScope{EntityKind: "season", TMDBID: id, SeasonNumber: season, EpisodeNumber: -1, Endpoint: path, Locale: locale, ScopeKey: scopeKey.Encode()}, true
+	}
+	if m := tmdbEpisodeResponsePath.FindStringSubmatch(path); m != nil {
+		id, _ := strconv.ParseInt(m[1], 10, 64)
+		season, _ := strconv.Atoi(m[2])
+		episode, _ := strconv.Atoi(m[3])
+		if profile := q.Get("append_to_response"); profile != "" {
+			scopeKey.Set("append_to_response", profile)
+		}
+		return tmdbAuthorityScope{EntityKind: "episode", TMDBID: id, SeasonNumber: season, EpisodeNumber: episode, Endpoint: path, Locale: locale, ScopeKey: scopeKey.Encode()}, true
+	}
+	if rePerson.MatchString(path) {
+		kind, id := pathTmdbID(path)
+		if profile := q.Get("append_to_response"); profile != "" {
+			scopeKey.Set("append_to_response", profile)
+		}
+		return tmdbAuthorityScope{EntityKind: kind, TMDBID: int64(id), SeasonNumber: -1, EpisodeNumber: -1, Endpoint: strings.Split(path, "?")[0], Locale: locale, ScopeKey: scopeKey.Encode()}, true
+	}
+	return tmdbAuthorityScope{}, false
+}
+
+// serveTMDBAuthoritativeRecord is an offline strict read. It does not consult
+// the expiring HTTP cache and never starts a provider request.
+func (s *server) serveTMDBAuthoritativeRecord(w http.ResponseWriter, r *http.Request, path string) bool {
+	if s.pool == nil {
+		return false
+	}
+	var available bool
+	if err := s.pool.QueryRow(r.Context(), `SELECT to_regclass('catalog.tmdb_authoritative_records') IS NOT NULL AND to_regclass('catalog.tmdb_artwork_paths') IS NOT NULL`).Scan(&available); err != nil || !available {
+		return false
+	}
+	scope, ok := tmdbAuthorityRequestScope(path, r.URL.Query())
+	if !ok {
+		return false
+	}
+	var body []byte
+	var fetchedAt time.Time
+	err := s.pool.QueryRow(r.Context(), `SELECT response,fetched_at FROM catalog.tmdb_authoritative_records
+WHERE entity_kind=$1 AND tmdb_id=$2 AND season_number=$3 AND episode_number=$4
+AND endpoint=$5 AND locale=$6 AND scope_key=$7`, scope.EntityKind, scope.TMDBID,
+		normalizedSeason(scope), normalizedEpisode(scope), scope.Endpoint, scope.Locale, scope.ScopeKey).Scan(&body, &fetchedAt)
+	if err == pgx.ErrNoRows {
+		return false
+	}
+	if err != nil {
+		if s.log != nil {
+			s.log.Error("authoritative catalogue read failed", "kind", scope.EntityKind, "id", scope.TMDBID, "err", err)
+		}
+		writeCatalogueError(w, http.StatusServiceUnavailable, "catalogue unavailable")
+		return true
+	}
+	var document map[string]json.RawMessage
+	if len(body) == 0 || len(body) > 8<<20 || json.Unmarshal(body, &document) != nil || document == nil {
+		writeCatalogueError(w, http.StatusServiceUnavailable, "catalogue unavailable")
+		return true
+	}
+	if err := s.hydrateTMDBArtworkPaths(r.Context(), scope, document, extrasAsked(r.URL.Query())["images"]); err != nil {
+		if s.log != nil {
+			s.log.Error("authoritative artwork read failed", "kind", scope.EntityKind, "id", scope.TMDBID, "err", err)
+		}
+		writeCatalogueError(w, http.StatusServiceUnavailable, "catalogue unavailable")
+		return true
+	}
+	body, _ = json.Marshal(document)
+	gz := gzipBytes(body)
+	if scope.EntityKind == "movie" || scope.EntityKind == "tv" {
+		gz, _ = serveVariant(gz, extrasAsked(r.URL.Query()))
+		kind, id := scope.EntityKind, int(scope.TMDBID)
+		gz, _ = withCatalogueIMDbRating(gz, s.currentCatalogueIMDbRating(r.Context(), kind, id))
+	}
+	sum := sha256.Sum256(gz)
+	writeJSON(w, r, http.StatusOK, gz, hex.EncodeToString(sum[:]), 0, 0)
+	_ = fetchedAt // retained by the durable record for provenance and freshness ordering.
+	return true
+}
+
+func (s *server) hydrateTMDBArtworkPaths(ctx context.Context, scope tmdbAuthorityScope, document map[string]json.RawMessage, includeAlternatives bool) error {
+	entity, id, season, episode := scope.EntityKind, scope.TMDBID, normalizedSeason(scope), normalizedEpisode(scope)
+	sourcePrefix := fmt.Sprintf("%s|%s|%s|%%", scope.Endpoint, scope.Locale, scope.ScopeKey)
+	rows, err := s.pool.Query(ctx, `SELECT role,path,language,preferred FROM catalog.tmdb_artwork_paths
+WHERE entity_kind=$1 AND tmdb_id=$2 AND season_number=$3 AND episode_number=$4
+AND source_scope LIKE $5
+ORDER BY role,preferred DESC,observed_at DESC,path`, entity, id, season, episode, sourcePrefix)
+	if err != nil {
+		return err
+	}
+	type asset struct {
+		path, language string
+		preferred      bool
+	}
+	assets := map[string][]asset{}
+	for rows.Next() {
+		var a asset
+		var role string
+		if err := rows.Scan(&role, &a.path, &a.language, &a.preferred); err != nil {
+			rows.Close()
+			return err
+		}
+		assets[role] = append(assets[role], a)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	rootKeys := map[string]string{"poster": "poster_path", "backdrop": "backdrop_path", "still": "still_path", "profile": "profile_path"}
+	for role, key := range rootKeys {
+		if _, present := document[key]; present || len(assets[role]) == 0 {
+			continue
+		}
+		for _, a := range assets[role] {
+			if a.preferred {
+				raw, _ := json.Marshal(a.path)
+				document[key] = raw
+				break
+			}
+		}
+	}
+	if raw, ok := document["credits"]; ok {
+		var credits map[string]json.RawMessage
+		if json.Unmarshal(raw, &credits) == nil {
+			ids := []int64{}
+			for _, key := range []string{"cast", "crew", "guest_stars"} {
+				var people []map[string]json.RawMessage
+				if json.Unmarshal(credits[key], &people) != nil {
+					continue
+				}
+				for _, person := range people {
+					var personID int64
+					if json.Unmarshal(person["id"], &personID) == nil && personID > 0 {
+						ids = append(ids, personID)
+					}
+				}
+			}
+			if len(ids) != 0 {
+				rows, err := s.pool.Query(ctx, `SELECT DISTINCT ON (tmdb_id) tmdb_id,path FROM catalog.tmdb_artwork_paths
+WHERE entity_kind='person' AND role='profile' AND preferred AND tmdb_id=ANY($1::bigint[])
+ORDER BY tmdb_id,observed_at DESC,path`, ids)
+				if err != nil {
+					return err
+				}
+				profiles := map[int64]string{}
+				for rows.Next() {
+					var personID int64
+					var path string
+					if err := rows.Scan(&personID, &path); err != nil {
+						rows.Close()
+						return err
+					}
+					profiles[personID] = path
+				}
+				if err := rows.Err(); err != nil {
+					rows.Close()
+					return err
+				}
+				rows.Close()
+				for _, key := range []string{"cast", "crew", "guest_stars"} {
+					var people []map[string]json.RawMessage
+					if json.Unmarshal(credits[key], &people) != nil {
+						continue
+					}
+					for _, person := range people {
+						if _, present := person["profile_path"]; present {
+							continue
+						}
+						var personID int64
+						if json.Unmarshal(person["id"], &personID) == nil {
+							if path := profiles[personID]; path != "" {
+								value, _ := json.Marshal(path)
+								person["profile_path"] = value
+							}
+						}
+					}
+					credits[key], _ = json.Marshal(people)
+				}
+				document["credits"], _ = json.Marshal(credits)
+			}
+		}
+	}
+	if raw, ok := document["episodes"]; ok {
+		var episodes []map[string]json.RawMessage
+		if json.Unmarshal(raw, &episodes) == nil {
+			ids := []int64{}
+			for _, episode := range episodes {
+				var guests []map[string]json.RawMessage
+				if json.Unmarshal(episode["guest_stars"], &guests) != nil {
+					continue
+				}
+				for _, guest := range guests {
+					var personID int64
+					if json.Unmarshal(guest["id"], &personID) == nil && personID > 0 {
+						ids = append(ids, personID)
+					}
+				}
+			}
+			if len(ids) != 0 {
+				rows, err := s.pool.Query(ctx, `SELECT DISTINCT ON (tmdb_id) tmdb_id,path FROM catalog.tmdb_artwork_paths WHERE entity_kind='person' AND role='profile' AND preferred AND tmdb_id=ANY($1::bigint[]) ORDER BY tmdb_id,observed_at DESC,path`, ids)
+				if err != nil {
+					return err
+				}
+				profiles := map[int64]string{}
+				for rows.Next() {
+					var personID int64
+					var path string
+					if err := rows.Scan(&personID, &path); err != nil {
+						rows.Close()
+						return err
+					}
+					profiles[personID] = path
+				}
+				if err := rows.Err(); err != nil {
+					rows.Close()
+					return err
+				}
+				rows.Close()
+				for _, episode := range episodes {
+					var guests []map[string]json.RawMessage
+					if json.Unmarshal(episode["guest_stars"], &guests) != nil {
+						continue
+					}
+					for _, guest := range guests {
+						if _, present := guest["profile_path"]; present {
+							continue
+						}
+						var personID int64
+						if json.Unmarshal(guest["id"], &personID) == nil {
+							if path := profiles[personID]; path != "" {
+								value, _ := json.Marshal(path)
+								guest["profile_path"] = value
+							}
+						}
+					}
+					episode["guest_stars"], _ = json.Marshal(guests)
+				}
+				document["episodes"], _ = json.Marshal(episodes)
+			}
+		}
+	}
+	if includeAlternatives && (scope.EntityKind == "movie" || scope.EntityKind == "tv") {
+		var images map[string]json.RawMessage
+		if raw, ok := document["images"]; ok {
+			_ = json.Unmarshal(raw, &images)
+		}
+		if images == nil {
+			images = map[string]json.RawMessage{}
+		}
+		arrayKeys := map[string]string{"poster": "posters", "backdrop": "backdrops", "logo": "logos"}
+		for role, key := range arrayKeys {
+			items := make([]map[string]any, 0, len(assets[role]))
+			seen := map[string]bool{}
+			if raw := images[key]; len(raw) != 0 {
+				var existing []map[string]any
+				if json.Unmarshal(raw, &existing) == nil {
+					for _, item := range existing {
+						if p, ok := item["file_path"].(string); ok {
+							items = append(items, item)
+							seen[p] = true
+						}
+					}
+				}
+			}
+			for _, a := range assets[role] {
+				if !seen[a.path] {
+					items = append(items, map[string]any{"file_path": a.path, "iso_639_1": a.language})
+					seen[a.path] = true
+				}
+			}
+			if len(items) != 0 {
+				raw, _ := json.Marshal(items)
+				images[key] = raw
+			}
+		}
+		raw, _ := json.Marshal(images)
+		document["images"] = raw
+	}
+	return nil
+}
+
+// enqueueTMDBAuthoritativeResponse persists the full unfiltered body before a
+// live handler can remove appended sections or return it to the caller.
+func (s *server) enqueueTMDBAuthoritativeResponse(ctx context.Context, path string, q url.Values, res *storedResponse) error {
+	if !s.tmdbCatalogueEnabled() || s.pool == nil || res == nil || res.status != 200 {
+		return nil
+	}
+	scope, ok := tmdbAuthorityRequestScope(path, q)
+	if !ok {
+		return nil
+	}
+	if err := scope.validate(); err != nil {
+		return err
+	}
+	body := gunzipBytes(res.body)
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(body, &object); err != nil || object == nil {
+		return fmt.Errorf("invalid TMDB response for authoritative handoff")
+	}
+	_, err := s.pool.Exec(ctx, `INSERT INTO catalog.tmdb_authoritative_response_queue
+(entity_kind,tmdb_id,season_number,episode_number,endpoint,locale,scope_key,fetched_at,response)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb) ON CONFLICT DO NOTHING`, scope.EntityKind, scope.TMDBID,
+		normalizedSeason(scope), normalizedEpisode(scope), scope.Endpoint, scope.Locale, scope.ScopeKey,
+		res.fetchedAt, string(body))
+	return err
+}
+
+func (s *server) processTMDBAuthoritativeResponse(ctx context.Context) {
+	if !s.tmdbCatalogueEnabled() || s.pool == nil {
+		return
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback(ctx)
+	var id int64
+	var scope tmdbAuthorityScope
+	var fetchedAt time.Time
+	var body []byte
+	err = tx.QueryRow(ctx, `SELECT response_id,entity_kind,tmdb_id,season_number,episode_number,endpoint,locale,scope_key,fetched_at,response
+FROM catalog.tmdb_authoritative_response_queue WHERE status='pending' ORDER BY response_id LIMIT 1 FOR UPDATE SKIP LOCKED`).Scan(
+		&id, &scope.EntityKind, &scope.TMDBID, &scope.SeasonNumber, &scope.EpisodeNumber,
+		&scope.Endpoint, &scope.Locale, &scope.ScopeKey, &fetchedAt, &body)
+	if err == pgx.ErrNoRows {
+		return
+	}
+	if err != nil {
+		return
+	}
+	if _, err = storeTMDBAuthoritativeResponse(ctx, tx, scope, fetchedAt, body); err != nil {
+		_ = tx.Rollback(ctx)
+		_, _ = s.pool.Exec(ctx, `UPDATE catalog.tmdb_authoritative_response_queue SET status='review',attempts=attempts+1,last_error=left($2,240) WHERE response_id=$1 AND status='pending'`, id, err.Error())
+		return
+	}
+	if err = queueTMDBRelatedDetails(ctx, tx, scope, body); err != nil {
+		return
+	}
+	if _, err = tx.Exec(ctx, `UPDATE catalog.tmdb_authoritative_response_queue SET status='done',attempts=attempts+1,last_error=NULL WHERE response_id=$1`, id); err != nil {
+		return
+	}
+	_ = tx.Commit(ctx)
+}
+
+func queueTMDBRelatedDetails(ctx context.Context, tx pgx.Tx, scope tmdbAuthorityScope, body []byte) error {
+	var root struct {
+		Seasons []struct {
+			Number int `json:"season_number"`
+		} `json:"seasons"`
+		Episodes []struct {
+			Number int     `json:"episode_number"`
+			Season int     `json:"season_number"`
+			Still  *string `json:"still_path"`
+			Guests []struct {
+				ID      int64   `json:"id"`
+				Profile *string `json:"profile_path"`
+			} `json:"guest_stars"`
+		} `json:"episodes"`
+		Credits struct {
+			Cast []struct {
+				ID      int64   `json:"id"`
+				Profile *string `json:"profile_path"`
+			} `json:"cast"`
+			Crew []struct {
+				ID      int64   `json:"id"`
+				Profile *string `json:"profile_path"`
+			} `json:"crew"`
+		} `json:"credits"`
+	}
+	if err := json.Unmarshal(body, &root); err != nil {
+		return err
+	}
+	const imageProfile = "append_to_response=images"
+	queue := func(kind string, id int64, season, episode int, endpoint string) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO catalog.tmdb_authoritative_fetch_queue(entity_kind,tmdb_id,season_number,episode_number,endpoint,locale,scope_key) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, kind, id, season, episode, endpoint, scope.Locale, imageProfile); err != nil {
+			return err
+		}
+		return nil
+	}
+	if scope.EntityKind == "tv" {
+		for _, season := range root.Seasons {
+			if season.Number < 0 {
+				continue
+			}
+			endpoint := fmt.Sprintf("tv/%d/season/%d", scope.TMDBID, season.Number)
+			var exists bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog.tmdb_authoritative_records WHERE entity_kind='season' AND tmdb_id=$1 AND season_number=$2 AND episode_number=-1 AND endpoint=$3 AND locale=$4 AND scope_key=$5)`, scope.TMDBID, season.Number, endpoint, scope.Locale, imageProfile).Scan(&exists); err != nil {
+				return err
+			}
+			if !exists {
+				if err := queue("season", scope.TMDBID, int(season.Number), -1, endpoint); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if scope.EntityKind == "season" {
+		for _, episode := range root.Episodes {
+			if episode.Number < 0 || (episode.Still != nil && *episode.Still != "") {
+				continue
+			}
+			season := episode.Season
+			if season < 0 {
+				season = scope.SeasonNumber
+			}
+			endpoint := fmt.Sprintf("tv/%d/season/%d/episode/%d", scope.TMDBID, season, episode.Number)
+			var hasStill bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog.tmdb_authoritative_records WHERE entity_kind='episode' AND tmdb_id=$1 AND season_number=$2 AND episode_number=$3 AND locale=$4 AND (NULLIF(response->>'still_path','') IS NOT NULL OR jsonb_array_length(COALESCE(response#>'{images,stills}','[]'::jsonb))>0))`, scope.TMDBID, season, episode.Number, scope.Locale).Scan(&hasStill); err != nil {
+				return err
+			}
+			if !hasStill {
+				if err := queue("episode", scope.TMDBID, season, episode.Number, endpoint); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	people := []struct {
+		id   int64
+		path *string
+	}{}
+	for _, person := range root.Credits.Cast {
+		people = append(people, struct {
+			id   int64
+			path *string
+		}{person.ID, person.Profile})
+	}
+	for _, person := range root.Credits.Crew {
+		people = append(people, struct {
+			id   int64
+			path *string
+		}{person.ID, person.Profile})
+	}
+	for _, episode := range root.Episodes {
+		for _, person := range episode.Guests {
+			people = append(people, struct {
+				id   int64
+				path *string
+			}{person.ID, person.Profile})
+		}
+	}
+	seen := map[int64]bool{}
+	for _, person := range people {
+		if person.id <= 0 || seen[person.id] || (person.path != nil && *person.path != "") {
+			continue
+		}
+		seen[person.id] = true
+		var hasProfile bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog.tmdb_artwork_paths WHERE entity_kind='person' AND tmdb_id=$1 AND role='profile' AND preferred) OR EXISTS(SELECT 1 FROM catalog.tmdb_authoritative_records WHERE entity_kind='person' AND tmdb_id=$1 AND NULLIF(response->>'profile_path','') IS NOT NULL)`, person.id).Scan(&hasProfile); err != nil {
+			return err
+		}
+		if !hasProfile {
+			if err := queue("person", person.id, -1, -1, fmt.Sprintf("person/%d", person.id)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func enqueueTMDBIdentityResolution(ctx context.Context, tx pgx.Tx, imdb string, claimKind string, claimID int64, ownerKind string, ownerID int64, at time.Time, hash string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO catalog.tmdb_identity_resolution_queue(imdb_id,claim_kind,claim_tmdb_id,owner_kind,owner_tmdb_id,fetched_at,response_sha256)
+VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, imdb, claimKind, claimID, ownerKind, ownerID, at, hash)
+	return err
+}
+
+func (s *server) processTMDBIdentityResolution(ctx context.Context) {
+	if !s.tmdbCatalogueEnabled() || s.pool == nil {
+		return
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return
+	}
+	var id, claimID, ownerID int64
+	var imdb, claimKind, ownerKind, token string
+	var at time.Time
+	var hash string
+	err = tx.QueryRow(ctx, `SELECT resolution_id,imdb_id,claim_kind,claim_tmdb_id,owner_kind,owner_tmdb_id,fetched_at,response_sha256 FROM catalog.tmdb_identity_resolution_queue WHERE (status='pending' AND due_at<=now()) OR (status='processing' AND lease_expires<now()) ORDER BY due_at,resolution_id LIMIT 1 FOR UPDATE SKIP LOCKED`).Scan(&id, &imdb, &claimKind, &claimID, &ownerKind, &ownerID, &at, &hash)
+	if err == pgx.ErrNoRows {
+		_ = tx.Rollback(ctx)
+		return
+	}
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		return
+	}
+	if err = tx.QueryRow(ctx, `UPDATE catalog.tmdb_identity_resolution_queue SET status='processing',attempts=attempts+1,lease_token=md5(random()::text||clock_timestamp()::text),lease_expires=now()+interval '2 minutes' WHERE resolution_id=$1 RETURNING lease_token`, id).Scan(&token); err != nil {
+		_ = tx.Rollback(ctx)
+		return
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return
+	}
+	path := "find/" + imdb
+	q := url.Values{"external_source": {"imdb_id"}, "language": {"en-US"}}
+	key, err := canonicalKey(path, q)
+	var res *storedResponse
+	if err == nil {
+		res, err = s.fetchSingle(ctx, key, path, q, "find", true)
+	}
+	if err != nil {
+		status, delay := "pending", "1 minute"
+		if isTMDBAuthenticationFailure(err) {
+			status, delay = "review", "0 seconds"
+		}
+		_, _ = s.pool.Exec(ctx, `UPDATE catalog.tmdb_identity_resolution_queue SET status=$3,due_at=now()+$4::interval,last_error=left($5,240),lease_token=NULL,lease_expires=NULL WHERE resolution_id=$1 AND lease_token=$2`, id, token, status, delay, scrub(err.Error()))
+		return
+	}
+	var matches []tmdbFindMatch
+	if res.status == http.StatusOK {
+		matches, err = parseTMDBFindMatches(gunzipBytes(res.body))
+		if err != nil {
+			_, _ = s.pool.Exec(ctx, `UPDATE catalog.tmdb_identity_resolution_queue SET status='review',last_error=left($3,240),lease_token=NULL,lease_expires=NULL WHERE resolution_id=$1 AND lease_token=$2`, id, token, err.Error())
+			return
+		}
+	}
+	s.applyTMDBIdentityResolution(ctx, id, token, imdb, claimKind, claimID, ownerKind, ownerID, at, hash, matches)
+}
+
+type tmdbFindMatch struct {
+	Kind string
+	ID   int64
+}
+
+func parseTMDBFindMatches(body []byte) ([]tmdbFindMatch, error) {
+	var result struct {
+		Movies []struct {
+			ID int64 `json:"id"`
+		} `json:"movie_results"`
+		TV []struct {
+			ID int64 `json:"id"`
+		} `json:"tv_results"`
+	}
+	if len(body) == 0 || len(body) > 8<<20 || json.Unmarshal(body, &result) != nil {
+		return nil, fmt.Errorf("invalid typed TMDB Find response")
+	}
+	matches := make([]tmdbFindMatch, 0, len(result.Movies)+len(result.TV))
+	for _, v := range result.Movies {
+		if v.ID <= 0 {
+			return nil, fmt.Errorf("invalid movie identity in TMDB Find")
+		}
+		matches = append(matches, tmdbFindMatch{Kind: "movie", ID: v.ID})
+	}
+	for _, v := range result.TV {
+		if v.ID <= 0 {
+			return nil, fmt.Errorf("invalid TV identity in TMDB Find")
+		}
+		matches = append(matches, tmdbFindMatch{Kind: "tv", ID: v.ID})
+	}
+	return matches, nil
+}
+
+func (s *server) applyTMDBIdentityResolution(ctx context.Context, queueID int64, token, imdb, claimKind string, claimID int64, ownerKind string, ownerID int64, at time.Time, hash string, matches []tmdbFindMatch) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback(ctx)
+	var lease bool
+	if err := tx.QueryRow(ctx, `SELECT status='processing' AND lease_token=$2 FROM catalog.tmdb_identity_resolution_queue WHERE resolution_id=$1 FOR UPDATE`, queueID, token).Scan(&lease); err != nil || !lease {
+		return
+	}
+	var currentHash string
+	var currentAt time.Time
+	err = tx.QueryRow(ctx, `SELECT response_sha256,observed_at FROM catalog.tmdb_authoritative_field_state WHERE entity_kind=$1 AND tmdb_id=$2 AND field_name='imdb_id' AND locale='en-US' AND scope_key=''`, claimKind, claimID).Scan(&currentHash, &currentAt)
+	if err == nil && (currentHash != hash || !currentAt.Equal(at)) {
+		_, _ = tx.Exec(ctx, `UPDATE catalog.tmdb_identity_resolution_queue SET status='done',last_error='superseded by newer claim',lease_token=NULL,lease_expires=NULL WHERE resolution_id=$1`, queueID)
+		_ = tx.Commit(ctx)
+		return
+	}
+	if err != nil && err != pgx.ErrNoRows {
+		return
+	}
+	winnerKind, winnerID := "", int64(0)
+	winnerExists := false
+	if len(matches) == 1 {
+		winnerKind, winnerID = matches[0].Kind, matches[0].ID
+	}
+	if winnerKind != "" {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog.titles WHERE kind=$1 AND tmdb_id=$2)`, winnerKind, winnerID).Scan(&exists); err != nil {
+			return
+		}
+		if !exists {
+			winnerKind = ""
+		} else {
+			winnerExists = true
+		}
+	}
+	_, _ = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(749381205)`)
+	var currentOwners []tmdbTitleOwner
+	rows, err := tx.Query(ctx, `SELECT kind,tmdb_id FROM catalog.titles WHERE imdb_id=$1 FOR UPDATE`, imdb)
+	if err != nil {
+		return
+	}
+	for rows.Next() {
+		var o tmdbTitleOwner
+		if err := rows.Scan(&o.kind, &o.id); err != nil {
+			rows.Close()
+			return
+		}
+		currentOwners = append(currentOwners, o)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return
+	}
+	rows.Close()
+	selected := winnerExists
+	if winnerKind != "" {
+		for _, o := range currentOwners {
+			if o.kind == winnerKind && o.id == winnerID {
+				selected = true
+			}
+		}
+		if winnerKind == claimKind && winnerID == claimID {
+			selected = true
+		}
+	}
+	if selected {
+		var winnerObserved time.Time
+		err := tx.QueryRow(ctx, `SELECT observed_at FROM catalog.tmdb_authoritative_field_state WHERE entity_kind=$1 AND tmdb_id=$2 AND field_name='imdb_id' AND locale='en-US' AND scope_key=''`, winnerKind, winnerID).Scan(&winnerObserved)
+		if err != nil && err != pgx.ErrNoRows {
+			return
+		}
+		if err == nil && winnerObserved.After(at) {
+			_, _ = tx.Exec(ctx, `UPDATE catalog.tmdb_identity_resolution_queue SET status='done',last_error='superseded by newer owner claim',lease_token=NULL,lease_expires=NULL WHERE resolution_id=$1`, queueID)
+			_ = tx.Commit(ctx)
+			return
+		}
+		var oldID pgtype.Text
+		var oldSource pgtype.Text
+		var oldVerified pgtype.Bool
+		if err := tx.QueryRow(ctx, `SELECT imdb_id,imdb_id_source,imdb_verified FROM catalog.titles WHERE kind=$1 AND tmdb_id=$2 FOR UPDATE`, winnerKind, winnerID).Scan(&oldID, &oldSource, &oldVerified); err != nil {
+			return
+		}
+		if oldID.Valid && oldID.String != imdb {
+			var protected bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog.titles WHERE imdb_id=$1 AND NOT(kind=$2 AND tmdb_id=$3) AND (imdb_id_source='tmdb_api' OR imdb_verified=true))`, oldID.String, winnerKind, winnerID).Scan(&protected); err != nil {
+				return
+			}
+			if protected {
+				selected = false
+			}
+		}
+	}
+	if selected {
+		if _, err := tx.Exec(ctx, `UPDATE catalog.titles SET imdb_id=NULL,imdb_id_source=NULL,imdb_verified=false WHERE imdb_id=$1 AND NOT(kind=$2 AND tmdb_id=$3)`, imdb, winnerKind, winnerID); err != nil {
+			return
+		}
+		if _, err := tx.Exec(ctx, `UPDATE catalog.titles SET imdb_id=$3,imdb_id_source='tmdb_api',imdb_verified=false WHERE kind=$1 AND tmdb_id=$2 AND (imdb_id IS DISTINCT FROM $3 OR imdb_id_source IS DISTINCT FROM 'tmdb_api' OR imdb_verified IS DISTINCT FROM false)`, winnerKind, winnerID, imdb); err != nil {
+			return
+		}
+		for _, o := range append(currentOwners, tmdbTitleOwner{kind: winnerKind, id: winnerID}) {
+			value := "null"
+			disposition := "cleared"
+			if o.kind == winnerKind && o.id == winnerID {
+				b, _ := json.Marshal(imdb)
+				value = string(b)
+				disposition = "applied"
+			}
+			if err := writeTMDBFieldState(ctx, tx, o.kind, o.id, "imdb_id", "en-US", at, hash, value); err != nil {
+				return
+			}
+			sc := tmdbAuthorityScope{EntityKind: o.kind, TMDBID: o.id, SeasonNumber: -1, EpisodeNumber: -1, Endpoint: o.kind, Locale: "en-US"}
+			var claimValue any
+			if disposition == "applied" {
+				claimValue = imdb
+			}
+			if err := saveTMDBIdentityClaim(ctx, tx, sc, "imdb_id", claimValue, at, hash, disposition, nil); err != nil {
+				return
+			}
+			if _, err := syncTMDBTitleProjection(ctx, tx, o.kind, o.id); err != nil {
+				return
+			}
+		}
+		_, err = tx.Exec(ctx, `UPDATE catalog.tmdb_identity_resolution_queue SET status='done',last_error=NULL,lease_token=NULL,lease_expires=NULL WHERE resolution_id=$1`, queueID)
+	} else {
+		// Keep the full provider observations but remove the disputed key from all
+		// current rows so an ambiguous Find cannot leave a false unique owner.
+		if _, err = tx.Exec(ctx, `UPDATE catalog.titles SET imdb_id=NULL,imdb_id_source=NULL,imdb_verified=false WHERE imdb_id=$1`, imdb); err != nil {
+			return
+		}
+		for _, o := range currentOwners {
+			if err := writeTMDBFieldState(ctx, tx, o.kind, o.id, "imdb_id", "en-US", at, hash, "null"); err != nil {
+				return
+			}
+			if _, err := syncTMDBTitleProjection(ctx, tx, o.kind, o.id); err != nil {
+				return
+			}
+		}
+		for _, o := range []tmdbTitleOwner{{kind: claimKind, id: claimID}, {kind: ownerKind, id: ownerID}} {
+			if err := writeTMDBFieldState(ctx, tx, o.kind, o.id, "imdb_id", "en-US", at, hash, "null"); err != nil {
+				return
+			}
+		}
+		_, err = tx.Exec(ctx, `UPDATE catalog.tmdb_identity_resolution_queue SET status='unresolved',last_error='TMDB Find was ambiguous or did not identify a local typed title',lease_token=NULL,lease_expires=NULL WHERE resolution_id=$1`, queueID)
+	}
+	if err == nil {
+		_ = tx.Commit(ctx)
+	}
+}
+
+// processTMDBAuthoritativeFetch admits one related detail request per tick.
+// fetchSingle shares the same limiter/cooldown and durably hands its full body
+// to the response queue before returning.
+func (s *server) processTMDBAuthoritativeFetch(ctx context.Context) {
+	if !s.tmdbCatalogueEnabled() || s.pool == nil {
+		return
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return
+	}
+	var id int64
+	var path, locale, token, kind, scopeKey string
+	var season, episode int
+	err = tx.QueryRow(ctx, `SELECT work_id,entity_kind,season_number,episode_number,endpoint,locale,scope_key FROM catalog.tmdb_authoritative_fetch_queue
+WHERE (status='pending' AND due_at<=now()) OR (status='processing' AND lease_expires<now()) ORDER BY due_at,work_id LIMIT 1 FOR UPDATE SKIP LOCKED`).Scan(&id, &kind, &season, &episode, &path, &locale, &scopeKey)
+	if err == pgx.ErrNoRows {
+		_ = tx.Rollback(ctx)
+		return
+	}
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		return
+	}
+	if err := tx.QueryRow(ctx, `UPDATE catalog.tmdb_authoritative_fetch_queue SET status='processing',attempts=attempts+1,lease_token=md5(random()::text||clock_timestamp()::text),lease_expires=now()+interval '2 minutes' WHERE work_id=$1 RETURNING lease_token`, id).Scan(&token); err != nil {
+		_ = tx.Rollback(ctx)
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return
+	}
+	q := url.Values{"language": {locale}}
+	if scopeKey == "append_to_response=images" {
+		q.Set("append_to_response", "images")
+	}
+	key, err := canonicalKey(path, q)
+	var response *storedResponse
+	if err == nil {
+		response, err = s.fetchSingle(ctx, key, path, q, kind, true)
+	}
+	status := "done"
+	lastError := ""
+	if err != nil {
+		status = "pending"
+		if isTMDBAuthenticationFailure(err) {
+			status = "review"
+		}
+		lastError = scrub(err.Error())
+	}
+	if response != nil && response.status != http.StatusOK {
+		status = "review"
+		lastError = "TMDB season detail returned non-success status"
+	}
+	delay := "0 seconds"
+	if status == "pending" {
+		delay = "1 minute"
+	}
+	_, _ = s.pool.Exec(ctx, `UPDATE catalog.tmdb_authoritative_fetch_queue SET status=$2,due_at=now()+$3::interval,last_error=NULLIF($4,''),lease_token=NULL,lease_expires=NULL WHERE work_id=$1 AND status='processing' AND lease_token=$5`, id, status, delay, lastError, token)
+}

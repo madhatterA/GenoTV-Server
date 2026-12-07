@@ -16,7 +16,7 @@ func newPostgresSearchRepository(pool *pgxpool.Pool) *postgresSearchRepository {
 }
 
 func (p *postgresSearchRepository) LookupID(ctx context.Context, id SearchID) ([]SearchHit, error) {
-	rows, err := p.pool.Query(ctx, `SELECT media_uid, media_type, tmdb_id, imdb_id, title, release_year, poster_path, search_rank_score
+	rows, err := p.pool.Query(ctx, `SELECT media_uid, media_type, tmdb_id, imdb_id, title, release_year, poster_path, search_rank_score, round(imdb_rating::numeric,1)::double precision
 		FROM public.media_search_catalog
 		WHERE ($1 = 'imdb' AND imdb_id = $2) OR ($1 = 'tmdb' AND tmdb_id = $3)
 		ORDER BY media_type, media_uid LIMIT 2`, string(id.Kind), id.IMDb, id.TMDB)
@@ -43,8 +43,9 @@ func (p *postgresSearchRepository) SearchMedia(ctx context.Context, spec SearchS
 	if spec.Year > 0 {
 		year = spec.Year
 	}
-	rows, err := p.pool.Query(ctx, `SELECT media_uid, media_type, tmdb_id, imdb_id, title, release_year, poster_path, search_rank_score
-		FROM public.search_media_catalog_typed($1, $2, $3, $4)`, query, year, nullableSearchType(typ), boundedSearchLimit(spec.Limit, searchDefaultLimit))
+	rows, err := p.pool.Query(ctx, `SELECT c.media_uid, c.media_type, c.tmdb_id, c.imdb_id, c.title, c.release_year, c.poster_path, c.search_rank_score, round(m.imdb_rating::numeric,1)::double precision
+		FROM public.search_media_catalog_typed($1, $2, $3, $4) c
+		JOIN public.media_search_catalog m USING (media_uid)`, query, year, nullableSearchType(typ), boundedSearchLimit(spec.Limit, searchDefaultLimit))
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +109,8 @@ func scanMediaHits(rows mediaSearchRows) ([]SearchHit, error) {
 		var hit SearchHit
 		var imdbID, posterPath *string
 		var releaseYear *int
-		if err := rows.Scan(&hit.ID, &hit.MediaType, &hit.TMDBID, &imdbID, &hit.Title, &releaseYear, &posterPath, &hit.Score); err != nil {
+		var imdbRating *float64
+		if err := rows.Scan(&hit.ID, &hit.MediaType, &hit.TMDBID, &imdbID, &hit.Title, &releaseYear, &posterPath, &hit.Score, &imdbRating); err != nil {
 			return nil, err
 		}
 		if imdbID != nil {
@@ -119,6 +121,9 @@ func scanMediaHits(rows mediaSearchRows) ([]SearchHit, error) {
 		}
 		if releaseYear != nil {
 			hit.ReleaseYear = *releaseYear
+		}
+		if imdbRating != nil {
+			hit.IMDBRating = *imdbRating
 		}
 		hit.Kind = "media"
 		hit.Tier = "cold"

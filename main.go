@@ -192,6 +192,7 @@ func (s *server) serveCatalogue(w http.ResponseWriter, r *http.Request, database
 		lang = "en-US"
 	}
 	kind, _ := classify(path)
+	titleKind, titleID, titleKey, titleDetail := titleInfo(path, lang)
 	key, err := canonicalKey(path, q)
 	if err != nil {
 		w.Header().Set("Cache-Control", "no-store")
@@ -204,8 +205,11 @@ func (s *server) serveCatalogue(w http.ResponseWriter, r *http.Request, database
 	}
 	// Trending metadata must be refreshed on catalogue requests; title details stay local.
 	liveCatalogue := databaseOnly && strings.HasPrefix(path, "trending/")
-	if k, _, tkey, ok := titleInfo(path, lang); ok {
-		kind, key = k, tkey // 7.11: one row per title per language
+	if titleDetail {
+		kind, key = titleKind, titleKey // 7.11: one row per title per language
+	}
+	if databaseOnly && !liveCatalogue && s.serveTMDBAuthoritativeRecord(w, r, path) {
+		return
 	}
 	res, err := s.store.get(ctx, key)
 	if err != nil {
@@ -286,6 +290,9 @@ func (s *server) serveCatalogue(w http.ResponseWriter, r *http.Request, database
 	if res.status == 200 && isTitlePath(path) {
 		// 7.11: fewer extras asked -> answer from the full row without them
 		body, etag = serveVariant(res.body, extrasAsked(q))
+	}
+	if res.status == 200 && titleDetail {
+		body, etag = withCatalogueIMDbRating(body, s.currentCatalogueIMDbRating(ctx, titleKind, titleID))
 	}
 	edge, browser := s.serveTTL(path, kind, res)
 	writeJSON(w, r, res.status, body, etag, edge, browser)
@@ -371,6 +378,10 @@ func main() {
 		return
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if err := validateCatalogueSettings(); err != nil {
+		log.Error("invalid TMDB catalogue settings", "err", err)
+		os.Exit(1)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -390,7 +401,7 @@ func main() {
 		pool:  pool,
 		store: newPGStore(pool),
 		tmdb: newTmdbClient(os.Getenv("TMDB_TOKEN"),
-			getenv("TMDB_BASE", "https://api.themoviedb.org/3"), log),
+			getenv("TMDB_BASE", "https://api.themoviedb.org/3"), log, pool),
 		omdb:       newOmdbState(os.Getenv("OMDB_KEY"), pool, log),
 		log:        log,
 		preload:    strings.Split(getenv("PRELOAD_LANGS", "en-US,fa-IR"), ","),

@@ -28,26 +28,27 @@ var pathOK = regexp.MustCompile(`^(configuration$|movie/|tv/|search/|discover/|t
 // `query` is handled separately (its cleaned form must be 1-100 characters).
 // `api_key` is accepted and ignored so old app builds keep working.
 var allowedSettings = map[string]*regexp.Regexp{
-	"external_source":           regexp.MustCompile(`^imdb_id$`),
-	"language":                  regexp.MustCompile(`^[a-z]{2}-[A-Z]{2}$`),
-	"page":                      regexp.MustCompile(`^([1-9]|[1-9][0-9]|[1-4][0-9]{2}|500)$`),
-	"include_adult":             regexp.MustCompile(`^false$`),
-	"append_to_response":        regexp.MustCompile(`^(external_ids|credits|keywords)(,(external_ids|credits|keywords)){0,2}$`),
-	"with_genres":               regexp.MustCompile(`^\d+([,|]\d+)*$`),
-	"with_keywords":             regexp.MustCompile(`^\d+([,|]\d+)*$`),
-	"with_origin_country":       regexp.MustCompile(`^[A-Z]{2}$`),
-	"with_production_country":   regexp.MustCompile(`^[A-Z]{2}$`),
-	"with_cast":                 regexp.MustCompile(`^\d+$`),
-	"with_crew":                 regexp.MustCompile(`^\d+$`),
-	"primary_release_date.gte":  regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`),
-	"primary_release_date.lte":  regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`),
-	"first_air_date.gte":        regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`),
-	"first_air_date.lte":        regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`),
-	"release_date.lte":          regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`),
-	"with_release_type":         regexp.MustCompile(`^\d+(\|\d+)*$`),
-	"sort_by":                   regexp.MustCompile(`^(popularity|vote_average|primary_release_date|first_air_date)\.desc$|^(title|name)\.asc$`),
-	"vote_count.gte":            regexp.MustCompile(`^([1-9]\d{0,3}|0|10000)$`),
-	"api_key":                   regexp.MustCompile(`.*`),
+	"external_source":          regexp.MustCompile(`^imdb_id$`),
+	"language":                 regexp.MustCompile(`^[a-z]{2}-[A-Z]{2}$`),
+	"page":                     regexp.MustCompile(`^([1-9]|[1-9][0-9]|[1-4][0-9]{2}|500)$`),
+	"include_adult":            regexp.MustCompile(`^false$`),
+	"append_to_response":       regexp.MustCompile(`^(external_ids|credits|keywords|images)(,(external_ids|credits|keywords|images)){0,3}$`),
+	"include_image_language":   regexp.MustCompile(`^(null|[a-z]{2})(,(null|[a-z]{2}))*$`),
+	"with_genres":              regexp.MustCompile(`^\d+([,|]\d+)*$`),
+	"with_keywords":            regexp.MustCompile(`^\d+([,|]\d+)*$`),
+	"with_origin_country":      regexp.MustCompile(`^[A-Z]{2}$`),
+	"with_production_country":  regexp.MustCompile(`^[A-Z]{2}$`),
+	"with_cast":                regexp.MustCompile(`^\d+$`),
+	"with_crew":                regexp.MustCompile(`^\d+$`),
+	"primary_release_date.gte": regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`),
+	"primary_release_date.lte": regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`),
+	"first_air_date.gte":       regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`),
+	"first_air_date.lte":       regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`),
+	"release_date.lte":         regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`),
+	"with_release_type":        regexp.MustCompile(`^\d+(\|\d+)*$`),
+	"sort_by":                  regexp.MustCompile(`^(popularity|vote_average|primary_release_date|first_air_date)\.desc$|^(title|name)\.asc$`),
+	"vote_count.gte":           regexp.MustCompile(`^([1-9]\d{0,3}|0|10000)$`),
+	"api_key":                  regexp.MustCompile(`.*`),
 }
 
 // AllowedSettingNames exists for the app-compatibility test (7.12). `query`
@@ -153,11 +154,11 @@ func validateFindRoute(path string, q url.Values) error {
 }
 
 var (
-	reMovie    = regexp.MustCompile(`^movie/(\d+)$`)
-	reTv       = regexp.MustCompile(`^tv/(\d+)$`)
-	reSeason   = regexp.MustCompile(`^tv/(\d+)/season/(\d+)$`)
-	rePerson   = regexp.MustCompile(`^person/(\d+)`)
-	reListish  = regexp.MustCompile(`^(movie|tv)/(popular|top_rated|now_playing|upcoming|on_the_air|airing_today)$`)
+	reMovie   = regexp.MustCompile(`^movie/(\d+)$`)
+	reTv      = regexp.MustCompile(`^tv/(\d+)$`)
+	reSeason  = regexp.MustCompile(`^tv/(\d+)/season/(\d+)$`)
+	rePerson  = regexp.MustCompile(`^person/(\d+)`)
+	reListish = regexp.MustCompile(`^(movie|tv)/(popular|top_rated|now_playing|upcoming|on_the_air|airing_today)$`)
 )
 
 // titleInfo reports whether this is a 7.11 title row (one stored copy per
