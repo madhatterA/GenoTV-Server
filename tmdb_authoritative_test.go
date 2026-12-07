@@ -17,10 +17,10 @@ import (
 func TestTMDBAuthoritativeMergeAndArtworkScope(t *testing.T) {
 	pool := startTempPG(t)
 	ctx := context.Background()
-	if err := migrate(ctx, pool); err != nil {
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog; CREATE TABLE catalog.titles(kind text,tmdb_id int,title text,original_title text,overview text,tagline text,genres text[],tmdb_rating real,tmdb_votes int,popularity real,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id)); INSERT INTO catalog.titles(kind,tmdb_id,title,original_title,overview,tagline,genres,tmdb_rating,tmdb_votes,popularity) VALUES('movie',42,'stale title','old','old overview','keep tagline','{Old}',1.0,2,3.0);`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `INSERT INTO catalog.titles(kind,tmdb_id,title,original_title,overview,tagline,genres,tmdb_rating,tmdb_votes,popularity,data_source,data_as_of) VALUES('movie',42,'stale title','old','old overview','keep tagline','{Old}',1.0,2,3.0,'test',current_date)`); err != nil {
+	if err := migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
 	scope := tmdbAuthorityScope{EntityKind: "movie", TMDBID: 42, SeasonNumber: -1, EpisodeNumber: -1, Endpoint: "movie", Locale: "en-US", ScopeKey: "append=images"}
@@ -91,7 +91,7 @@ func TestTMDBAuthoritativeMergeAndArtworkScope(t *testing.T) {
 		t.Fatalf("expected stale rejection, got %v", err)
 	}
 	_ = tx.Rollback(ctx)
-	// Explicit null/empty updates preserve canonical data and saved artwork; zero ratings remain valid.
+	// A later response with an explicit empty image set clears alternatives in that scope; omitted overview/tagline remain unchanged.
 	later := []byte(`{"id":42,"title":"Fresh title","overview":null,"tagline":"","genres":[],"vote_average":0,"vote_count":0,"images":{"posters":[]}}`)
 	tx, err = pool.Begin(ctx)
 	if err != nil {
@@ -123,13 +123,63 @@ func TestTMDBAuthoritativeMergeAndArtworkScope(t *testing.T) {
 	}
 }
 
+func TestTMDBAuthorityEmptyAliasAndIdentifiersPreserveCanonicalValues(t *testing.T) {
+	pool := startTempPG(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog;
+CREATE TABLE catalog.titles(kind text,tmdb_id int,title text,original_title text,overview text,tagline text,runtime int,genres text[],adult boolean,imdb_id text,imdb_id_source text,imdb_verified boolean,tvdb_id int,tmdb_rating real,tmdb_votes int,popularity real,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id));
+INSERT INTO catalog.titles(kind,tmdb_id,title,runtime,genres,adult,imdb_id,imdb_id_source,imdb_verified,tvdb_id) VALUES('tv',77,'Keep title',42,'{Drama}',true,'tt1234567','trusted_import',true,700);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	scope := tmdbAuthorityScope{EntityKind: "tv", TMDBID: 77, SeasonNumber: -1, EpisodeNumber: -1, Endpoint: "tv", Locale: "en-US", ScopeKey: "append=external_ids"}
+	body := []byte(`{"id":77,"name":"Keep title","runtime":null,"episode_run_time":[],"genres":[],"adult":false,"external_ids":{"imdb_id":null,"tvdb_id":null}}`)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeTMDBAuthoritativeResponse(ctx, tx, scope, time.Date(2026, 12, 7, 2, 0, 0, 0, time.UTC), body); err != nil {
+		tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var title string
+	var runtime, tvdb *int
+	var genres []string
+	var adult bool
+	var imdb *string
+	var source *string
+	var verified bool
+	if err := pool.QueryRow(ctx, `SELECT title,runtime,genres,adult,imdb_id,imdb_id_source,imdb_verified,tvdb_id FROM catalog.titles WHERE kind='tv' AND tmdb_id=77`).Scan(&title, &runtime, &genres, &adult, &imdb, &source, &verified, &tvdb); err != nil {
+		t.Fatal(err)
+	}
+	if title != "Keep title" || runtime == nil || *runtime != 42 || len(genres) != 1 || genres[0] != "Drama" || adult || imdb == nil || *imdb != "tt1234567" || source == nil || *source != "trusted_import" || !verified || tvdb == nil || *tvdb != 700 {
+		t.Fatalf("empty response erased canonical values or false was rejected: title=%q runtime=%v genres=%v adult=%v imdb=%v source=%v verified=%v tvdb=%v", title, runtime, genres, adult, imdb, source, verified, tvdb)
+	}
+	var rawRuntime, rawGenres, rawIMDb, rawTVDB json.RawMessage
+	for field, target := range map[string]*json.RawMessage{"runtime": &rawRuntime, "genres": &rawGenres, "imdb_id": &rawIMDb, "tvdb_id": &rawTVDB} {
+		if err := pool.QueryRow(ctx, `SELECT value FROM catalog.tmdb_authoritative_field_state WHERE entity_kind='tv' AND tmdb_id=77 AND field_name=$1 AND scope_key=''`, field).Scan(target); err != nil {
+			t.Fatalf("missing raw field state %s: %v", field, err)
+		}
+	}
+	if string(rawRuntime) != "null" || string(rawGenres) != "[]" || string(rawIMDb) != "null" || string(rawTVDB) != "null" {
+		t.Fatalf("raw provider values not retained: runtime=%s genres=%s imdb=%s tvdb=%s", rawRuntime, rawGenres, rawIMDb, rawTVDB)
+	}
+}
+
 func TestTMDBLiveResponseHandoffReplaysWithoutAnotherFetch(t *testing.T) {
 	pool := startTempPG(t)
 	ctx := context.Background()
 	if err := migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	_, err := pool.Exec(ctx, `INSERT INTO catalog.titles(kind,tmdb_id,title,data_source,data_as_of) VALUES('movie',42,'old','test',current_date)`)
+	_, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog;
+CREATE TABLE catalog.titles(kind text,tmdb_id int,title text,original_title text,overview text,tagline text,genres text[],tmdb_rating real,tmdb_votes int,popularity real,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id));
+INSERT INTO catalog.titles(kind,tmdb_id,title) VALUES('movie',42,'old');`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,9 +454,7 @@ func TestTMDBLiveMissHandsOffFullBodyBeforeStrictFiltering(t *testing.T) {
 	if err := migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS catalog.imdb_only_titles(imdb_id text,kind text,imdb_type text);
-CREATE TABLE IF NOT EXISTS public.media_search_catalog(media_uid text PRIMARY KEY,media_type text,tmdb_id int,imdb_id text,title text,imdb_rating real,imdb_votes int NOT NULL DEFAULT 0,alt_titles text[] NOT NULL DEFAULT '{}',tmdb_rating real,tmdb_votes int NOT NULL DEFAULT 0,tmdb_popularity real NOT NULL DEFAULT 0,updated_at timestamptz NOT NULL DEFAULT now());
-INSERT INTO catalog.titles(kind,tmdb_id,title,data_source,data_as_of,overview,homepage,runtime,genres) VALUES('movie',42,'old','test',current_date,'Saved overview','https://saved.example/',99,'{Drama}')`); err != nil {
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog; CREATE TABLE catalog.titles(kind text,tmdb_id int,title text,imdb_id text,imdb_id_source text,imdb_verified boolean DEFAULT false,tvdb_id int,original_title text,overview text,tagline text,homepage text,runtime int,genres text[],keywords text[],tmdb_rating real,tmdb_votes int,popularity real,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id)); CREATE TABLE catalog.imdb_only_titles(imdb_id text,kind text,imdb_type text); CREATE TABLE catalog.reviewed_identity_rejections(kind text,tmdb_id int,rejected_imdb_id text); INSERT INTO catalog.titles(kind,tmdb_id,title,overview,homepage,runtime,genres) VALUES('movie',42,'old','Saved overview','https://saved.example/',99,'{Drama}');`); err != nil {
 		t.Fatal(err)
 	}
 	calls := 0
@@ -533,9 +581,9 @@ CREATE TABLE catalog.ratings(imdb_id text,imdb_rating real,imdb_votes int);
 CREATE TABLE catalog.alt_titles(imdb_id text,title text,ordering int);
 CREATE TABLE catalog.episodes(episode_imdb_id text,series_imdb_id text,season int,episode int);
 CREATE TABLE public.media_search_catalog(media_uid text PRIMARY KEY,media_type text,tmdb_id int,imdb_id text,imdb_rating real,imdb_votes int NOT NULL,alt_titles text[] NOT NULL,tmdb_rating real,tmdb_votes int NOT NULL,tmdb_popularity real NOT NULL,updated_at timestamptz NOT NULL DEFAULT now());
-INSERT INTO catalog.titles(kind,tmdb_id,imdb_id,imdb_id_source,imdb_verified,tvdb_id,title,runtime,genres,adult,tmdb_rating,tmdb_votes,popularity) VALUES('tv',10,'tt9999999','legacy',false,100,'Old TV',42,'{Drama}',true,6,10,1),('movie',20,'tt1234567','legacy',false,NULL,'Wrong movie',NULL,NULL,NULL,5,9,2),('movie',30,'tt7654321','tmdb_api',false,NULL,'Provider owner',NULL,NULL,NULL,4,8,3),('tv',40,'tt1111111','legacy',false,NULL,'Second TV',NULL,NULL,NULL,3,7,4);
+INSERT INTO catalog.titles(kind,tmdb_id,imdb_id,imdb_id_source,imdb_verified,tvdb_id,title,tmdb_rating,tmdb_votes,popularity) VALUES('tv',10,'tt9999999','legacy',false,100,'Old TV',6,10,1),('movie',20,'tt1234567','legacy',false,NULL,'Wrong movie',5,9,2),('movie',30,'tt7654321','tmdb_api',false,NULL,'Provider owner',4,8,3),('tv',40,'tt1111111','legacy',false,NULL,'Second TV',3,7,4);
 INSERT INTO catalog.imdb_only_titles VALUES('tt1234567','tv','tvSeries');
-INSERT INTO catalog.ratings VALUES('tt1234567',8.8,50),('tt7654321',7.7,70);
+INSERT INTO catalog.ratings VALUES('tt1234567',8.8,50),('tt7654321',7.7,70),('tt9999999',1,2);
 INSERT INTO catalog.alt_titles VALUES('tt1234567','New Alias',1);
 INSERT INTO catalog.episodes VALUES('ttepisode1','tt9999999',1,1);
 INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,imdb_id,imdb_rating,imdb_votes,alt_titles,tmdb_rating,tmdb_votes,tmdb_popularity) VALUES('tv_10','tv',10,'tt9999999',1,2,'{}',6,10,1),('movie_20','movie',20,'tt1234567',8.8,50,'{Wrong Alias}',5,9,2),('movie_30','movie',30,'tt7654321',7.7,70,'{}',4,8,3),('tv_40','tv',40,'tt1111111',NULL,0,'{}',3,7,4);`
@@ -560,8 +608,8 @@ INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,imdb_id,imd
 	if err = tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if result.IdentityConflict {
-		t.Fatal("unverified legacy owner blocked authoritative transfer")
+	if !result.IdentityConflict {
+		t.Fatal("legacy identity collision was not deferred to unique typed Find")
 	}
 	var targetID, episodeSeries string
 	var ownerID, targetSource, ownerSource *string
@@ -572,8 +620,8 @@ INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,imdb_id,imd
 	if err := pool.QueryRow(ctx, `SELECT imdb_id,imdb_id_source FROM catalog.titles WHERE kind='movie' AND tmdb_id=20`).Scan(&ownerID, &ownerSource); err != nil {
 		t.Fatal(err)
 	}
-	if targetID != "tt1234567" || targetSource == nil || *targetSource != "tmdb_api" || targetVerified || ownerID != nil || ownerSource != nil {
-		t.Fatalf("identity transfer failed: target=%s source=%v verified=%v owner=%v/%v", targetID, targetSource, targetVerified, ownerID, ownerSource)
+	if targetID != "tt9999999" || targetSource == nil || *targetSource != "legacy" || targetVerified || ownerID == nil || *ownerID != "tt1234567" || ownerSource == nil || *ownerSource != "legacy" {
+		t.Fatalf("unverified collision changed before Find proof: target=%s source=%v verified=%v owner=%v/%v", targetID, targetSource, targetVerified, ownerID, ownerSource)
 	}
 	var projectedID string
 	var projectedRating float32
@@ -581,18 +629,18 @@ INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,imdb_id,imd
 	if err := pool.QueryRow(ctx, `SELECT imdb_id,imdb_rating,alt_titles FROM public.media_search_catalog WHERE media_uid='tv_10'`).Scan(&projectedID, &projectedRating, &aliases); err != nil {
 		t.Fatal(err)
 	}
-	if projectedID != "tt1234567" || projectedRating != 8.8 || len(aliases) != 1 || aliases[0] != "New Alias" {
-		t.Fatalf("new projection did not rejoin: %s %v %v", projectedID, projectedRating, aliases)
+	if projectedID != "tt9999999" || projectedRating != 1 {
+		t.Fatalf("projection changed before Find proof: %s %v", projectedID, projectedRating)
 	}
 	var oldProjectionID *string
-	if err := pool.QueryRow(ctx, `SELECT imdb_id FROM public.media_search_catalog WHERE media_uid='movie_20'`).Scan(&oldProjectionID); err != nil || oldProjectionID != nil {
-		t.Fatalf("old projection retained transferred ID: %v %v", oldProjectionID, err)
+	if err := pool.QueryRow(ctx, `SELECT imdb_id FROM public.media_search_catalog WHERE media_uid='movie_20'`).Scan(&oldProjectionID); err != nil || oldProjectionID == nil || *oldProjectionID != "tt1234567" {
+		t.Fatalf("unverified legacy projection changed before Find proof: %v %v", oldProjectionID, err)
 	}
-	if err := pool.QueryRow(ctx, `SELECT series_imdb_id FROM catalog.episodes WHERE episode_imdb_id='ttepisode1'`).Scan(&episodeSeries); err != nil || episodeSeries != "tt1234567" {
-		t.Fatalf("episode parent was not transferred: %q %v", episodeSeries, err)
+	if err := pool.QueryRow(ctx, `SELECT series_imdb_id FROM catalog.episodes WHERE episode_imdb_id='ttepisode1'`).Scan(&episodeSeries); err != nil || episodeSeries != "tt9999999" {
+		t.Fatalf("episode parent changed before Find proof: %q %v", episodeSeries, err)
 	}
 	// Explicit nulls are retained for audit without clearing established IDs or their projection.
-	clear := []byte(`{"id":10,"name":"Correct TV","runtime":null,"episode_run_time":[],"genres":[],"adult":false,"external_ids":{"imdb_id":null,"tvdb_id":null}}`)
+	clear := []byte(`{"id":10,"name":"Correct TV","external_ids":{"imdb_id":null,"tvdb_id":null}}`)
 	tx, err = pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -610,25 +658,20 @@ INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,imdb_id,imd
 	if err := pool.QueryRow(ctx, `SELECT imdb_id,tvdb_id FROM catalog.titles WHERE kind='tv' AND tmdb_id=10`).Scan(&clearedID, &clearedTVDB); err != nil {
 		t.Fatal(err)
 	}
-	if clearedID == nil || *clearedID != "tt1234567" || clearedTVDB == nil || *clearedTVDB != 202 {
-		t.Fatalf("explicit null erased established IDs: %v %v", clearedID, clearedTVDB)
+	if clearedID == nil || *clearedID != "tt9999999" || clearedTVDB == nil || *clearedTVDB != 202 {
+		t.Fatalf("explicit null erased or invented established IDs: %v %v", clearedID, clearedTVDB)
 	}
 	var preservedProjectionID *string
-	if err := pool.QueryRow(ctx, `SELECT imdb_id FROM public.media_search_catalog WHERE media_uid='tv_10'`).Scan(&preservedProjectionID); err != nil || preservedProjectionID == nil || *preservedProjectionID != "tt1234567" {
+	if err := pool.QueryRow(ctx, `SELECT imdb_id FROM public.media_search_catalog WHERE media_uid='tv_10'`).Scan(&preservedProjectionID); err != nil || preservedProjectionID == nil || *preservedProjectionID != "tt9999999" {
 		t.Fatalf("null observation changed projection: %v %v", preservedProjectionID, err)
 	}
 	var rawIMDb json.RawMessage
 	if err := pool.QueryRow(ctx, `SELECT value FROM catalog.tmdb_authoritative_field_state WHERE entity_kind='tv' AND tmdb_id=10 AND field_name='imdb_id' AND scope_key=''`).Scan(&rawIMDb); err != nil || string(rawIMDb) != "null" {
 		t.Fatalf("raw null IMDb observation was not retained: %s %v", rawIMDb, err)
 	}
-	var runtime *int
-	var genres []string
-	var adult bool
-	if err := pool.QueryRow(ctx, `SELECT runtime,genres,adult FROM catalog.titles WHERE kind='tv' AND tmdb_id=10`).Scan(&runtime, &genres, &adult); err != nil {
-		t.Fatal(err)
-	}
-	if runtime == nil || *runtime != 42 || len(genres) != 1 || genres[0] != "Drama" || adult {
-		t.Fatalf("empty replacements erased saved fields or false was rejected: runtime=%v genres=%v adult=%v", runtime, genres, adult)
+	var nullDisposition string
+	if err := pool.QueryRow(ctx, `SELECT disposition FROM catalog.tmdb_identity_claims WHERE entity_kind='tv' AND tmdb_id=10 AND field_name='imdb_id' ORDER BY fetched_at DESC LIMIT 1`).Scan(&nullDisposition); err != nil || nullDisposition != "preserved_empty" {
+		t.Fatalf("empty observation disposition=%q err=%v", nullDisposition, err)
 	}
 	stale := []byte(`{"id":10,"name":"Old","external_ids":{"imdb_id":"tt9999999"}}`)
 	tx, err = pool.Begin(ctx)
@@ -674,13 +717,22 @@ INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,imdb_id,imd
 			_, _ = w.Write([]byte(`{"movie_results":[],"tv_results":[{"id":40}]}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"movie_results":[{"id":20}],"tv_results":[{"id":42}]}`))
+		if id == "tt7654322" {
+			_, _ = w.Write([]byte(`{"movie_results":[{"id":20}],"tv_results":[{"id":42}]}`))
+			return
+		}
+		if id == "tt7654323" {
+			_, _ = w.Write([]byte(`{"movie_results":[],"tv_results":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"movie_results":[{"id":999}],"tv_results":[]}`))
 	}))
 	defer upstream.Close()
 	t.Setenv("TMDB_CATALOGUE_SCHEDULING", "on")
 	t.Setenv("TMDB_CATALOGUE_RECONCILIATION", "on")
 	t.Setenv("TMDB_CATALOGUE_WRITES", "on")
 	resolver := &server{pool: pool, store: newPGStore(pool), tmdb: newTmdbClient("", upstream.URL, discardLogger(), pool), log: discardLogger()}
+	resolver.processTMDBIdentityResolution(ctx)
 	resolver.processTMDBIdentityResolution(ctx)
 	var resolvedID *string
 	if err := pool.QueryRow(ctx, `SELECT imdb_id FROM catalog.titles WHERE kind='tv' AND tmdb_id=40`).Scan(&resolvedID); err != nil || resolvedID == nil || *resolvedID != "tt7654321" {
@@ -725,10 +777,55 @@ INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,imdb_id,imd
 	}
 	var ambiguousOwner *string
 	var unresolved string
-	if err := pool.QueryRow(ctx, `SELECT imdb_id FROM catalog.titles WHERE kind='movie' AND tmdb_id=31`).Scan(&ambiguousOwner); err != nil || ambiguousOwner != nil {
-		t.Fatalf("ambiguous Find left false unique owner: %v %v", ambiguousOwner, err)
+	if err := pool.QueryRow(ctx, `SELECT imdb_id FROM catalog.titles WHERE kind='movie' AND tmdb_id=31`).Scan(&ambiguousOwner); err != nil || ambiguousOwner == nil || *ambiguousOwner != "tt7654322" {
+		t.Fatalf("ambiguous Find damaged pre-existing owner: %v %v", ambiguousOwner, err)
+	}
+	var ambiguousSource *string
+	var ambiguousProjection *string
+	if err := pool.QueryRow(ctx, `SELECT imdb_id_source FROM catalog.titles WHERE kind='movie' AND tmdb_id=31`).Scan(&ambiguousSource); err != nil || ambiguousSource == nil || *ambiguousSource != "tmdb_api" {
+		t.Fatalf("ambiguous Find changed owner source: %v %v", ambiguousSource, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT imdb_id FROM public.media_search_catalog WHERE media_uid='movie_31'`).Scan(&ambiguousProjection); err != nil || ambiguousProjection == nil || *ambiguousProjection != "tt7654322" {
+		t.Fatalf("ambiguous Find changed projection: %v %v", ambiguousProjection, err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT status FROM catalog.tmdb_identity_resolution_queue WHERE imdb_id='tt7654322'`).Scan(&unresolved); err != nil || unresolved != "unresolved" {
 		t.Fatalf("ambiguous resolution status=%q err=%v", unresolved, err)
+	}
+	// Empty Find and a unique Find result with no corresponding local row are
+	// equally insufficient grounds to erase the pre-existing owner.
+	for _, tc := range []struct {
+		imdb            string
+		owner, claimant int
+	}{{"tt7654323", 32, 43}, {"tt7654324", 33, 44}} {
+		if _, err := pool.Exec(ctx, `INSERT INTO catalog.titles(kind,tmdb_id,imdb_id,imdb_id_source,imdb_verified,title) VALUES('movie',$1,$2,'tmdb_api',false,'Protected owner'),('tv',$3,NULL,NULL,false,'Claimant')`, tc.owner, tc.imdb, tc.claimant); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,imdb_id,imdb_votes,alt_titles,tmdb_votes,tmdb_popularity) VALUES($1,'movie',$2,$3,0,'{}',0,0)`, fmt.Sprintf("movie_%d", tc.owner), tc.owner, tc.imdb); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,imdb_id,imdb_votes,alt_titles,tmdb_votes,tmdb_popularity) VALUES($1,'tv',$2,NULL,0,'{}',0,0)`, fmt.Sprintf("tv_%d", tc.claimant), tc.claimant); err != nil {
+			t.Fatal(err)
+		}
+		sc := tmdbAuthorityScope{EntityKind: "tv", TMDBID: int64(tc.claimant), SeasonNumber: -1, EpisodeNumber: -1, Endpoint: "tv", Locale: "en-US", ScopeKey: "append=external_ids"}
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = storeTMDBAuthoritativeResponse(ctx, tx, sc, at.Add(4*time.Minute), []byte(fmt.Sprintf(`{"id":%d,"name":"Claimant","external_ids":{"imdb_id":"%s"}}`, tc.claimant, tc.imdb)))
+		if err != nil {
+			tx.Rollback(ctx)
+			t.Fatal(err)
+		}
+		if err = tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		resolver.processTMDBIdentityResolution(ctx)
+		var retained, projected *string
+		if err := pool.QueryRow(ctx, `SELECT imdb_id FROM catalog.titles WHERE kind='movie' AND tmdb_id=$1`, tc.owner).Scan(&retained); err != nil || retained == nil || *retained != tc.imdb {
+			t.Fatalf("unproven Find changed owner %d: %v %v", tc.owner, retained, err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT imdb_id FROM public.media_search_catalog WHERE media_uid=$1`, fmt.Sprintf("movie_%d", tc.owner)).Scan(&projected); err != nil || projected == nil || *projected != tc.imdb {
+			t.Fatalf("unproven Find changed projection %d: %v %v", tc.owner, projected, err)
+		}
 	}
 }

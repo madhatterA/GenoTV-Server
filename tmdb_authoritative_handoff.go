@@ -190,8 +190,8 @@ func (s *server) overlayTMDBCanonicalEmptyValues(ctx context.Context, scope tmdb
 				if !present || !tmdbRawExplicitEmpty(value) {
 					continue
 				}
-				if value := canonical[field]; len(value) != 0 && !tmdbRawExplicitEmpty(value) {
-					links[field] = value
+				if canonicalValue := canonical[field]; len(canonicalValue) != 0 && !tmdbRawExplicitEmpty(canonicalValue) {
+					links[field] = canonicalValue
 				}
 			}
 			if encoded, err := json.Marshal(links); err == nil {
@@ -782,7 +782,9 @@ func (s *server) applyTMDBIdentityResolution(ctx context.Context, queueID int64,
 			winnerExists = true
 		}
 	}
-	_, _ = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(749381205)`)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(749381205)`); err != nil {
+		return
+	}
 	var currentOwners []tmdbTitleOwner
 	rows, err := tx.Query(ctx, `SELECT kind,tmdb_id FROM catalog.titles WHERE imdb_id=$1 FOR UPDATE`, imdb)
 	if err != nil {
@@ -811,6 +813,24 @@ func (s *server) applyTMDBIdentityResolution(ctx context.Context, queueID int64,
 		if winnerKind == claimKind && winnerID == claimID {
 			selected = true
 		}
+	}
+	if selected {
+		var hasAuthoritativeEvidence bool
+		err := tx.QueryRow(ctx, `SELECT EXISTS (
+ SELECT 1
+ FROM catalog.tmdb_authoritative_field_state s
+ JOIN catalog.tmdb_authoritative_records r
+   ON r.entity_kind=s.entity_kind AND r.tmdb_id=s.tmdb_id
+  AND r.response_sha256=s.response_sha256
+ WHERE s.entity_kind=$1 AND s.tmdb_id=$2 AND s.field_name='imdb_id'
+   AND s.locale='en-US' AND s.scope_key='' AND s.value=to_jsonb($3::text)
+   AND r.endpoint=$1 AND r.locale='en-US'
+   AND (r.response #>> '{external_ids,imdb_id}'=$3 OR r.response #>> '{imdb_id}'=$3)
+)`, winnerKind, winnerID, imdb).Scan(&hasAuthoritativeEvidence)
+		if err != nil {
+			return
+		}
+		selected = hasAuthoritativeEvidence
 	}
 	if selected {
 		var winnerObserved time.Time
@@ -848,7 +868,7 @@ func (s *server) applyTMDBIdentityResolution(ctx context.Context, queueID int64,
 		}
 		for _, o := range append(currentOwners, tmdbTitleOwner{kind: winnerKind, id: winnerID}) {
 			value := "null"
-			disposition := "cleared"
+			disposition := "transferred"
 			if o.kind == winnerKind && o.id == winnerID {
 				b, _ := json.Marshal(imdb)
 				value = string(b)
@@ -858,11 +878,7 @@ func (s *server) applyTMDBIdentityResolution(ctx context.Context, queueID int64,
 				return
 			}
 			sc := tmdbAuthorityScope{EntityKind: o.kind, TMDBID: o.id, SeasonNumber: -1, EpisodeNumber: -1, Endpoint: o.kind, Locale: "en-US"}
-			var claimValue any
-			if disposition == "applied" {
-				claimValue = imdb
-			}
-			if err := saveTMDBIdentityClaim(ctx, tx, sc, "imdb_id", claimValue, at, hash, disposition, nil); err != nil {
+			if err := saveTMDBIdentityClaim(ctx, tx, sc, "imdb_id", imdb, at, hash, disposition, imdb); err != nil {
 				return
 			}
 			if _, err := syncTMDBTitleProjection(ctx, tx, o.kind, o.id); err != nil {
@@ -871,25 +887,9 @@ func (s *server) applyTMDBIdentityResolution(ctx context.Context, queueID int64,
 		}
 		_, err = tx.Exec(ctx, `UPDATE catalog.tmdb_identity_resolution_queue SET status='done',last_error=NULL,lease_token=NULL,lease_expires=NULL WHERE resolution_id=$1`, queueID)
 	} else {
-		// Keep the full provider observations but remove the disputed key from all
-		// current rows so an ambiguous Find cannot leave a false unique owner.
-		if _, err = tx.Exec(ctx, `UPDATE catalog.titles SET imdb_id=NULL,imdb_id_source=NULL,imdb_verified=false WHERE imdb_id=$1`, imdb); err != nil {
-			return
-		}
-		for _, o := range currentOwners {
-			if err := writeTMDBFieldState(ctx, tx, o.kind, o.id, "imdb_id", "en-US", at, hash, "null"); err != nil {
-				return
-			}
-			if _, err := syncTMDBTitleProjection(ctx, tx, o.kind, o.id); err != nil {
-				return
-			}
-		}
-		for _, o := range []tmdbTitleOwner{{kind: claimKind, id: claimID}, {kind: ownerKind, id: ownerID}} {
-			if err := writeTMDBFieldState(ctx, tx, o.kind, o.id, "imdb_id", "en-US", at, hash, "null"); err != nil {
-				return
-			}
-		}
-		_, err = tx.Exec(ctx, `UPDATE catalog.tmdb_identity_resolution_queue SET status='unresolved',last_error='TMDB Find was ambiguous or did not identify a local typed title',lease_token=NULL,lease_expires=NULL WHERE resolution_id=$1`, queueID)
+		// An ambiguous, empty, non-local, or unsupported Find is not evidence
+		// that any existing owner is wrong. Preserve canonical IDs and projections.
+		_, err = tx.Exec(ctx, `UPDATE catalog.tmdb_identity_resolution_queue SET status='unresolved',last_error='TMDB Find did not prove a unique local typed owner with matching authoritative evidence',lease_token=NULL,lease_expires=NULL WHERE resolution_id=$1`, queueID)
 	}
 	if err == nil {
 		_ = tx.Commit(ctx)

@@ -299,7 +299,7 @@ func applyTMDBAuthorityIdentities(ctx context.Context, tx pgx.Tx, scope tmdbAuth
 		// An explicit provider null is retained in the observation, but it does
 		// not erase an established external identifier.
 		if c.value == nil {
-			disposition = "cleared"
+			disposition = "preserved_empty"
 		}
 		if c.field == "imdb_id" {
 			var oldID, oldSource pgtype.Text
@@ -365,19 +365,16 @@ func applyTMDBAuthorityIdentities(ctx context.Context, tx pgx.Tx, scope tmdbAuth
 					if err != nil {
 						return changed, fields, conflict, ownersToSync, err
 					}
+					if conflictOwner == nil && len(ownersToSync) > 0 {
+						// A title response proves the incoming claim, but it does not prove
+						// that a pre-existing legacy owner is the wrong typed title.
+						disposition = "conflict"
+						owner := ownersToSync[0]
+						conflictOwner = &owner
+					}
 					if conflictOwner != nil {
 						if err := enqueueTMDBIdentityResolution(ctx, tx, candidate, scope.EntityKind, scope.TMDBID, conflictOwner.kind, conflictOwner.id, fetchedAt, responseHash); err != nil {
 							return changed, fields, conflict, ownersToSync, err
-						}
-					}
-					if disposition == "applied" {
-						for _, owner := range ownersToSync {
-							if _, err := tx.Exec(ctx, `UPDATE catalog.titles SET imdb_id=NULL,imdb_id_source=NULL,imdb_verified=false WHERE kind=$1 AND tmdb_id=$2 AND imdb_id=$3`, owner.kind, owner.id, candidate); err != nil {
-								return changed, fields, conflict, ownersToSync, err
-							}
-							if err := writeTMDBFieldState(ctx, tx, owner.kind, owner.id, "imdb_id", scope.Locale, fetchedAt, responseHash, "null"); err != nil {
-								return changed, fields, conflict, ownersToSync, err
-							}
 						}
 					}
 				}
