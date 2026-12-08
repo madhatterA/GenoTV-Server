@@ -50,7 +50,7 @@ func (s *server) scheduleTMDBCatalogue(ctx context.Context) error {
 	_, err := s.pool.Exec(ctx, `INSERT INTO tmdb_catalogue_queue(media_type,tmdb_id,priority,due_at)
 SELECT kind,tmdb_id,CASE WHEN imdb_id IS NULL THEN 10 WHEN kind='tv' AND tvdb_id IS NULL THEN 25 ELSE 50 END,now() FROM catalog.titles
 WHERE (tmdb_api_fetched_at IS NULL OR tmdb_api_fetched_at<now()-interval '30 days')
-AND NOT EXISTS (SELECT 1 FROM tmdb_catalogue_queue q WHERE q.media_type=catalog.titles.kind AND q.tmdb_id=catalog.titles.tmdb_id AND q.status IN ('pending','processing'))
+AND NOT EXISTS (SELECT 1 FROM tmdb_catalogue_queue q WHERE q.media_type=catalog.titles.kind AND q.tmdb_id=catalog.titles.tmdb_id AND q.status IN ('pending','processing','review'))
 ORDER BY CASE WHEN imdb_id IS NULL THEN 10 WHEN kind='tv' AND tvdb_id IS NULL THEN 25 ELSE 50 END,popularity DESC NULLS LAST,kind,tmdb_id LIMIT 100
 ON CONFLICT(media_type,tmdb_id) DO UPDATE SET priority=LEAST(tmdb_catalogue_queue.priority,EXCLUDED.priority),status='pending',due_at=now(),updated_at=now(),last_error=NULL
 WHERE tmdb_catalogue_queue.status='done' AND tmdb_catalogue_queue.updated_at<now()-interval '30 days'`)
