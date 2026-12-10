@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -47,6 +48,7 @@ func (s *server) scheduleTMDBCatalogue(ctx context.Context) error {
 	if err := s.pool.QueryRow(ctx, `SELECT to_regclass('catalog.titles') IS NOT NULL`).Scan(&exists); err != nil || !exists {
 		return err
 	}
+	// Review rows stay manual and must not occupy the bounded scheduling page.
 	_, err := s.pool.Exec(ctx, `INSERT INTO tmdb_catalogue_queue(media_type,tmdb_id,priority,due_at)
 SELECT kind,tmdb_id,CASE WHEN imdb_id IS NULL THEN 10 WHEN kind='tv' AND tvdb_id IS NULL THEN 25 ELSE 50 END,now() FROM catalog.titles
 WHERE (tmdb_api_fetched_at IS NULL OR tmdb_api_fetched_at<now()-interval '30 days')
@@ -190,9 +192,13 @@ FROM tmdb_catalogue_queue WHERE media_type=$1 AND tmdb_id=$2 FOR UPDATE`, w.kind
 			imdb = ""
 		}
 	}
-	if w.kind == "tv" && details.ExternalIDs.TVDBID > 0 {
+	observedTVDBID := details.ExternalIDs.TVDBID
+	if observedTVDBID < 0 || observedTVDBID > math.MaxInt32 {
+		observedTVDBID = 0
+	}
+	if w.kind == "tv" && observedTVDBID > 0 {
 		_, err = tx.Exec(ctx, `UPDATE catalog.titles t SET tvdb_id=COALESCE(tvdb_id,$3) WHERE kind=$1 AND tmdb_id=$2
- AND (tvdb_id IS NULL OR tvdb_id=$3) AND NOT EXISTS (SELECT 1 FROM catalog.titles o WHERE o.kind='tv' AND o.tvdb_id=$3 AND o.tmdb_id<>$2)`, w.kind, w.id, details.ExternalIDs.TVDBID)
+ AND (tvdb_id IS NULL OR tvdb_id=$3) AND NOT EXISTS (SELECT 1 FROM catalog.titles o WHERE o.kind='tv' AND o.tvdb_id=$3 AND o.tmdb_id<>$2)`, w.kind, w.id, observedTVDBID)
 		if err != nil {
 			return err
 		}
@@ -209,8 +215,7 @@ FROM tmdb_catalogue_queue WHERE media_type=$1 AND tmdb_id=$2 FOR UPDATE`, w.kind
 		if !projectionExists {
 			return fmt.Errorf("%w: search projection row missing", errTMDBCatalogueReview)
 		}
-		_, updateErr := tx.Exec(ctx, `UPDATE public.media_search_catalog m SET imdb_id=t.imdb_id,imdb_rating=r.imdb_rating,imdb_votes=COALESCE(r.imdb_votes,0),alt_titles=COALESCE(a.titles,'{}'),tmdb_rating=t.tmdb_rating,tmdb_votes=COALESCE(t.tmdb_votes,0),tmdb_popularity=COALESCE(t.popularity,0),updated_at=GREATEST(clock_timestamp(),m.updated_at+interval '1 microsecond') FROM catalog.titles t LEFT JOIN catalog.ratings r ON r.imdb_id=t.imdb_id LEFT JOIN LATERAL (SELECT array_agg(title ORDER BY ordering) titles FROM catalog.alt_titles WHERE imdb_id=t.imdb_id) a ON TRUE WHERE t.kind=$1 AND t.tmdb_id=$2 AND m.media_type=t.kind AND m.tmdb_id=t.tmdb_id AND (m.imdb_id IS DISTINCT FROM t.imdb_id OR m.imdb_rating IS DISTINCT FROM r.imdb_rating OR m.imdb_votes IS DISTINCT FROM COALESCE(r.imdb_votes,0) OR m.alt_titles IS DISTINCT FROM COALESCE(a.titles,'{}') OR m.tmdb_rating IS DISTINCT FROM t.tmdb_rating OR m.tmdb_votes IS DISTINCT FROM COALESCE(t.tmdb_votes,0) OR m.tmdb_popularity IS DISTINCT FROM COALESCE(t.popularity,0))`, w.kind, w.id)
-		if updateErr != nil {
+		if _, updateErr := syncTMDBTitleProjection(ctx, tx, w.kind, int64(w.id)); updateErr != nil {
 			return updateErr
 		}
 	}
@@ -233,7 +238,7 @@ FROM tmdb_catalogue_queue WHERE media_type=$1 AND tmdb_id=$2 FOR UPDATE`, w.kind
 	if candidateIMDb != "" && imdb == "" {
 		disposition = "identity_conflict"
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO tmdb_catalogue_observations(media_type,tmdb_id,imdb_id,tvdb_id,response_hash,disposition,before_image,after_image) VALUES($1,$2,NULLIF($3,''),NULLIF($4,0),$5,$6,$7::jsonb,$8::jsonb)`, w.kind, w.id, candidateIMDb, details.ExternalIDs.TVDBID, hex.EncodeToString(sum[:]), disposition, beforeImage, afterImage)
+	_, err = tx.Exec(ctx, `INSERT INTO tmdb_catalogue_observations(media_type,tmdb_id,imdb_id,tvdb_id,response_hash,disposition,before_image,after_image) VALUES($1,$2,NULLIF($3,''),NULLIF($4,0),$5,$6,$7::jsonb,$8::jsonb)`, w.kind, w.id, candidateIMDb, observedTVDBID, hex.EncodeToString(sum[:]), disposition, beforeImage, afterImage)
 	if err != nil {
 		return err
 	}

@@ -30,7 +30,7 @@ func TestWithCatalogueIMDbRatingKeepsTMDBAndUsesProjectionValue(t *testing.T) {
 func TestCurrentCatalogueIMDbRatingRequiresMatchingTypedProjection(t *testing.T) {
 	pool := startTempPG(t)
 	ctx := context.Background()
-	_, err := pool.Exec(ctx, `CREATE SCHEMA catalog;
+	_, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog;
 		CREATE TABLE catalog.titles(kind text, tmdb_id integer, imdb_id text);
 		CREATE TABLE public.media_search_catalog(media_uid text, media_type text, tmdb_id integer, imdb_id text, imdb_rating real);
 		INSERT INTO catalog.titles VALUES ('tv',1668,'tt0108778'),('movie',1823798,NULL),('tv',1670,'tt0108779');

@@ -36,3 +36,6 @@ assets/media/
 /bin/
 coverage.out
 genometa
+__pycache__/
+*.py[cod]
+.DS_Store

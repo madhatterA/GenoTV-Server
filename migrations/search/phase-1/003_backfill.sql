@@ -71,8 +71,15 @@ BEGIN
       FROM batch t
       LEFT JOIN catalog.ratings r ON r.imdb_id=t.imdb_id
       LEFT JOIN LATERAL (
-        SELECT array_agg(x.title ORDER BY x.ordering) AS alt_titles
-        FROM catalog.alt_titles x WHERE x.imdb_id=t.imdb_id
+        SELECT array_agg(dedup.title ORDER BY dedup.ordering, dedup.title) AS alt_titles
+        FROM (
+          SELECT DISTINCT ON (lower(btrim(x.title))) x.title, x.ordering
+          FROM catalog.alt_titles x
+          WHERE x.imdb_id = t.imdb_id
+            AND x.title IS NOT NULL
+            AND btrim(x.title) <> ''
+          ORDER BY lower(btrim(x.title)), x.ordering, x.title
+        ) dedup
       ) a ON true
       LEFT JOIN LATERAL (
         SELECT i.path AS poster_path FROM catalog.image_links i
@@ -89,7 +96,7 @@ BEGIN
     INSERT INTO public.media_search_catalog (
       media_uid, media_type, tmdb_id, imdb_id, title, original_title, alt_titles,
       director_names, top_cast_names, genres, original_language, release_year, poster_path,
-      imdb_rating, imdb_votes, tmdb_rating, tmdb_votes, tmdb_popularity, rt_score, meta_score,
+      imdb_rating, imdb_votes, tmdb_rating, tmdb_votes, tmdb_popularity, tmdb_popularity_observed_at, rt_score, meta_score,
       search_rank_score, in_hot_index, title_norm, original_title_norm, trgm_title_text, search_tsv, updated_at
     )
     SELECT n.kind || '_' || n.tmdb_id, n.kind, n.tmdb_id, n.imdb_id,
@@ -99,6 +106,7 @@ BEGIN
       COALESCE(n.year, EXTRACT(YEAR FROM n.release_date)::smallint), n.poster_path,
       n.imdb_rating, GREATEST(COALESCE(n.imdb_votes,0),0), n.tmdb_rating,
       GREATEST(COALESCE(n.tmdb_votes,0),0), GREATEST(COALESCE(n.popularity,0),0),
+      CASE WHEN n.popularity IS NOT NULL THEN n.tmdb_api_fetched_at ELSE NULL END,
       n.rt_score, n.meta_score,
       LEAST(100.0, GREATEST(0.0, 12.0 * (
         0.60 * log(10, GREATEST(COALESCE(n.imdb_votes,0),0)::numeric + 1) +
@@ -122,11 +130,35 @@ BEGIN
       release_year=EXCLUDED.release_year, poster_path=EXCLUDED.poster_path,
       imdb_rating=EXCLUDED.imdb_rating, imdb_votes=EXCLUDED.imdb_votes,
       tmdb_rating=EXCLUDED.tmdb_rating, tmdb_votes=EXCLUDED.tmdb_votes,
-      tmdb_popularity=EXCLUDED.tmdb_popularity, rt_score=EXCLUDED.rt_score,
+      tmdb_popularity=EXCLUDED.tmdb_popularity,
+      tmdb_popularity_observed_at=EXCLUDED.tmdb_popularity_observed_at,
+      rt_score=EXCLUDED.rt_score,
       meta_score=EXCLUDED.meta_score, search_rank_score=EXCLUDED.search_rank_score,
+      former_titles=(
+        SELECT COALESCE(array_agg(DISTINCT t) FILTER (WHERE t IS NOT NULL AND btrim(t) <> ''), '{}'::text[])
+        FROM unnest(
+          public.media_search_catalog.former_titles
+          || CASE WHEN lower(btrim(public.media_search_catalog.title)) <> lower(btrim(EXCLUDED.title))
+                    AND lower(btrim(public.media_search_catalog.title)) <> lower(btrim(COALESCE(EXCLUDED.original_title, '')))
+                  THEN ARRAY[public.media_search_catalog.title] ELSE '{}'::text[] END
+          || CASE WHEN COALESCE(public.media_search_catalog.original_title, '') <> ''
+                    AND lower(btrim(public.media_search_catalog.original_title)) <> lower(btrim(EXCLUDED.title))
+                    AND lower(btrim(public.media_search_catalog.original_title)) <> lower(btrim(COALESCE(EXCLUDED.original_title, '')))
+                  THEN ARRAY[public.media_search_catalog.original_title] ELSE '{}'::text[] END
+        ) AS t
+      ),
       title_norm=EXCLUDED.title_norm, original_title_norm=EXCLUDED.original_title_norm,
-      trgm_title_text=EXCLUDED.trgm_title_text, search_tsv=EXCLUDED.search_tsv,
-      updated_at=now();
+      trgm_title_text=EXCLUDED.trgm_title_text,
+      search_tsv=EXCLUDED.search_tsv || setweight(to_tsvector('simple', public.immutable_unaccent(array_to_string(
+        public.media_search_catalog.former_titles
+        || CASE WHEN lower(btrim(public.media_search_catalog.title)) <> lower(btrim(EXCLUDED.title))
+                  AND lower(btrim(public.media_search_catalog.title)) <> lower(btrim(COALESCE(EXCLUDED.original_title, '')))
+                THEN ARRAY[public.media_search_catalog.title] ELSE '{}'::text[] END
+        || CASE WHEN COALESCE(public.media_search_catalog.original_title, '') <> ''
+                  AND lower(btrim(public.media_search_catalog.original_title)) <> lower(btrim(EXCLUDED.title))
+                  AND lower(btrim(public.media_search_catalog.original_title)) <> lower(btrim(COALESCE(EXCLUDED.original_title, '')))
+                THEN ARRAY[public.media_search_catalog.original_title] ELSE '{}'::text[] END, ' '))), 'B'),
+      updated_at=GREATEST(clock_timestamp(), public.media_search_catalog.updated_at + interval '1 microsecond');
     GET DIAGNOSTICS v_rows = ROW_COUNT;
 
     UPDATE public.media_search_backfill_state

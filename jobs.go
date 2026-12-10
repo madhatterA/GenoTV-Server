@@ -344,9 +344,58 @@ func (s *server) importRatings(ctx context.Context) {
 		s.log.Error("ratings upsert failed", "err", err)
 		return
 	}
+	if err := syncImportedRatingsProjection(ctx, tx); err != nil {
+		s.log.Error("ratings search projection failed", "err", err)
+		return
+	}
 	if err := tx.Commit(ctx); err != nil {
 		s.log.Error("ratings commit failed", "err", err)
 		return
 	}
 	s.log.Info("ratings imported", "rows", len(rows))
+}
+
+func syncImportedRatingsProjection(ctx context.Context, tx pgx.Tx) error {
+	var ready bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('public.media_search_catalog') IS NOT NULL
+		AND to_regclass('catalog.titles') IS NOT NULL
+		AND (SELECT count(*) FROM information_schema.columns
+		     WHERE table_schema='public' AND table_name='media_search_catalog'
+		       AND column_name IN ('imdb_id','imdb_rating','imdb_votes','tmdb_votes','tmdb_popularity','poster_path','release_year','search_rank_score','updated_at')) = 9`).Scan(&ready); err != nil || !ready {
+		return err
+	}
+	_, err := tx.Exec(ctx, `
+WITH src AS (
+  SELECT m.media_uid,
+         r.averageRating AS next_imdb_rating,
+         GREATEST(COALESCE(r.numVotes, 0), 0) AS next_imdb_votes,
+         LEAST(100.0, GREATEST(0.0, 12.0 * (
+           0.60 * log(10, GREATEST(COALESCE(r.numVotes, 0), 0)::numeric + 1) +
+           0.25 * log(10, GREATEST(COALESCE(m.tmdb_popularity, 0), 0)::numeric + 1) +
+           0.15 * log(10, GREATEST(COALESCE(m.tmdb_votes, 0), 0)::numeric + 1) +
+           CASE
+             WHEN t.release_date BETWEEN CURRENT_DATE - 90 AND CURRENT_DATE + 180 THEN 1.0
+             WHEN t.release_date >= CURRENT_DATE - 365 AND t.release_date < CURRENT_DATE - 90 THEN 0.4
+             ELSE 0.0
+           END
+         ) * CASE WHEN m.poster_path IS NULL OR COALESCE(m.release_year, EXTRACT(YEAR FROM t.release_date)::smallint) IS NULL
+                  THEN 0.5 ELSE 1.0 END))::real AS next_rank_score
+  FROM ratings_imp r
+  JOIN public.media_search_catalog m ON m.imdb_id = r.tconst
+  LEFT JOIN catalog.titles t ON t.kind = m.media_type AND t.tmdb_id = m.tmdb_id
+  WHERE r.tconst ~ '^tt\d+$' AND r.averageRating BETWEEN 1 AND 10
+)
+UPDATE public.media_search_catalog m
+SET imdb_rating = s.next_imdb_rating,
+    imdb_votes = s.next_imdb_votes,
+    search_rank_score = s.next_rank_score,
+    updated_at = GREATEST(clock_timestamp(), m.updated_at + interval '1 microsecond')
+FROM src s
+WHERE m.media_uid = s.media_uid
+  AND (
+    m.imdb_rating IS DISTINCT FROM s.next_imdb_rating OR
+    m.imdb_votes IS DISTINCT FROM s.next_imdb_votes OR
+    m.search_rank_score IS DISTINCT FROM s.next_rank_score
+  )`)
+	return err
 }

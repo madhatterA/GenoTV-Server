@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GenoMeta Admin Monitor</title>
+  <link rel="stylesheet" href="/admin/assets/app.css">
+</head>
+<body>
+  <div id="login-view" class="login-shell">
+    <form id="login-form" class="card login-card">
+      <div class="brand-row">
+        <img src="/admin/assets/logo.png" alt="GenoTV" class="brand-logo">
+        <div>
+          <h1>GenoMeta Admin</h1>
+          <p class="muted">Protected operational telemetry</p>
+        </div>
+      </div>
+      <label class="field">
+        <span>Username</span>
+        <input id="login-username" name="username" type="text" autocomplete="username" required maxlength="128">
+      </label>
+      <label class="field">
+        <span>Password</span>
+        <input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="1024">
+      </label>
+      <div id="captcha-status" class="captcha-box">ALTCHA v2 proof-of-work runs locally on submit</div>
+      <div id="login-error" class="error-banner hidden" role="alert"></div>
+      <button id="login-submit" type="submit" class="btn btn-primary">Sign In</button>
+    </form>
+  </div>
+
+  <div id="dashboard-view" class="dash-shell hidden">
+    <header class="topbar">
+      <div class="brand-row">
+        <img src="/admin/assets/logo.png" alt="GenoTV" class="brand-logo-sm">
+        <div>
+          <strong>GenoMeta Operations</strong>
+          <span id="host-platform" class="badge badge-muted">--</span>
+          <span id="capture-badge" class="badge badge-muted">Capture: --</span>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="sse-badge" class="badge badge-warn">CONNECTING</span>
+        <span id="sse-streams" class="muted small">Streams: 0</span>
+        <span id="session-user" class="muted small"></span>
+        <button id="btn-refresh" type="button" class="btn btn-ghost">Refresh</button>
+        <button id="btn-revoke-other" type="button" class="btn btn-ghost">Revoke Others</button>
+        <button id="btn-revoke-all" type="button" class="btn btn-danger">Revoke All</button>
+        <button id="btn-logout" type="button" class="btn btn-ghost">Logout</button>
+      </div>
+    </header>
+
+    <div id="dash-alert" class="error-banner hidden" role="alert"></div>
+
+    <section class="kpi-strip">
+      <div class="kpi"><span class="kpi-label">CPU</span><strong id="kpi-cpu" class="kpi-val">--</strong><span id="kpi-load" class="kpi-sub">load --</span></div>
+      <div class="kpi"><span class="kpi-label">RAM Used</span><strong id="kpi-ram" class="kpi-val">--</strong><span id="kpi-rss" class="kpi-sub">RSS --</span></div>
+      <div class="kpi"><span class="kpi-label">Live RPS</span><strong id="kpi-rps" class="kpi-val">--</strong><span id="kpi-rps-sub" class="kpi-sub">1m avg --</span></div>
+      <div class="kpi"><span class="kpi-label">P95 Latency</span><strong id="kpi-p95" class="kpi-val">--</strong><span id="kpi-p99" class="kpi-sub">P99 --</span></div>
+      <div class="kpi"><span class="kpi-label">Network RX / TX</span><strong id="kpi-net" class="kpi-val">--</strong><span id="kpi-iface" class="kpi-sub">iface --</span></div>
+      <div class="kpi"><span class="kpi-label">Hot Hit Rate</span><strong id="kpi-hot" class="kpi-val">--</strong><span id="kpi-zero" class="kpi-sub">zero --</span></div>
+      <div class="kpi"><span class="kpi-label">OMDb Usable Left</span><strong id="kpi-omdb" class="kpi-val">--</strong><span id="kpi-breaker" class="kpi-sub">circuit --</span></div>
+    </section>
+
+    <section class="card charts-card">
+      <div class="section-head">
+        <h2>Telemetry Trends</h2>
+        <div class="range-tabs" id="range-tabs">
+          <button type="button" class="tab active" data-range="15m">15m (Live 1s)</button>
+          <button type="button" class="tab" data-range="1h">1h</button>
+          <button type="button" class="tab" data-range="24h">24h</button>
+          <button type="button" class="tab" data-range="7d">7d</button>
+          <button type="button" class="tab" data-range="30d">30d</button>
+          <button type="button" class="tab" data-range="90d">90d</button>
+        </div>
+      </div>
+      <div class="charts-grid">
+        <div class="chart-box"><h3>Requests / sec</h3><svg id="chart-rps" viewBox="0 0 420 120"></svg></div>
+        <div class="chart-box"><h3>Latency P95 / Avg (ms)</h3><svg id="chart-lat" viewBox="0 0 420 120"></svg></div>
+        <div class="chart-box"><h3>CPU %</h3><svg id="chart-cpu" viewBox="0 0 420 120"></svg></div>
+        <div class="chart-box"><h3>Network RX + TX</h3><svg id="chart-net" viewBox="0 0 420 120"></svg></div>
+      </div>
+    </section>
+
+    <main class="panels-grid">
+      <section class="card panel">
+        <h2>1. Host System &amp; Hardware</h2>
+        <dl class="kv-grid" id="panel-host"></dl>
+      </section>
+
+      <section class="card panel">
+        <div class="section-head">
+          <h2>2. Network &amp; Data Usage</h2>
+          <a id="btn-export-csv" href="/admin/api/usage?days=30&amp;format=csv" class="btn btn-ghost small">Export CSV</a>
+        </div>
+        <dl class="kv-grid" id="panel-network"></dl>
+        <h3>Daily Usage Ledger</h3>
+        <div class="table-wrap"><table class="data-table" id="table-usage"><thead><tr><th>Date</th><th>RX</th><th>TX</th><th>API Bytes</th><th>Reqs</th><th>Hot/Cold</th></tr></thead><tbody></tbody></table></div>
+      </section>
+
+      <section class="card panel">
+        <h2>3. HTTP Traffic &amp; Latency</h2>
+        <dl class="kv-grid" id="panel-http"></dl>
+        <h3>Route Groups (1m)</h3>
+        <div class="table-wrap"><table class="data-table" id="table-routes"><thead><tr><th>Group</th><th>Reqs</th><th>Bytes</th><th>2xx/4xx/5xx</th><th>P50/P95/P99</th></tr></thead><tbody></tbody></table></div>
+        <h3>Slow Requests (&ge; 300ms)</h3>
+        <div class="table-wrap"><table class="data-table" id="table-slow"><thead><tr><th>Time</th><th>Method</th><th>Path</th><th>Status</th><th>Latency</th></tr></thead><tbody></tbody></table></div>
+      </section>
+
+      <section class="card panel">
+        <h2>4. Search &amp; Meilisearch</h2>
+        <dl class="kv-grid" id="panel-search"></dl>
+        <div class="table-wrap"><table class="data-table" id="table-meili"><thead><tr><th>Index</th><th>Docs</th><th>Indexing</th></tr></thead><tbody></tbody></table></div>
+      </section>
+
+      <section class="card panel">
+        <h2>5. PostgreSQL &amp; Go Runtime</h2>
+        <dl class="kv-grid" id="panel-pg"></dl>
+      </section>
+
+      <section class="card panel">
+        <h2>6. Providers &amp; Security Audit</h2>
+        <dl class="kv-grid" id="panel-providers"></dl>
+        <h3>Provider Queues</h3>
+        <div class="table-wrap"><table class="data-table" id="table-queues"><thead><tr><th>Queue</th><th>Status</th><th>Count</th></tr></thead><tbody></tbody></table></div>
+        <h3>Active Admin Sessions</h3>
+        <div class="table-wrap"><table class="data-table" id="table-sessions"><thead><tr><th>User</th><th>IP</th><th>Last Seen</th><th>Expires</th><th>Action</th></tr></thead><tbody></tbody></table></div>
+        <h3>Security Audit Log (Last 25)</h3>
+        <div class="table-wrap"><table class="data-table" id="table-audit"><thead><tr><th>Time</th><th>Event</th><th>User</th><th>IP</th><th>Detail</th></tr></thead><tbody></tbody></table></div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/admin/assets/app.js"></script>
+</body>
+</html>

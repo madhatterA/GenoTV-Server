@@ -60,7 +60,9 @@ func openDB(ctx context.Context, url string) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg.MaxConns = 10
+	// Keep headroom above concurrent Cold search (6) + Discover (6) semaphores
+	// so health, catalogue, ID lookups, and lifecycle writes do not starve.
+	cfg.MaxConns = 20
 	return pgxpool.NewWithConfig(ctx, cfg)
 }
 

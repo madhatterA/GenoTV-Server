@@ -61,6 +61,9 @@ func withCatalogueIMDbRating(gz []byte, rating *float64) ([]byte, string) {
 // serveCatalogueDatabaseFallback serves only fields already present in the
 // first-party title and IMDb episode tables. Missing TMDB-only fields stay absent.
 func (s *server) serveCatalogueDatabaseFallback(w http.ResponseWriter, r *http.Request, path string) bool {
+	if lang := r.URL.Query().Get("language"); lang != "" && lang != "en-US" {
+		return false
+	}
 	if match := catalogueEpisodePath.FindStringSubmatch(path); match != nil {
 		return s.serveCatalogueEpisode(w, r, match[1], match[2], match[3])
 	}
@@ -90,6 +93,7 @@ func (s *server) serveCatalogueTitle(w http.ResponseWriter, r *http.Request, kin
 	var releaseDate, lastAirDate, posterPath, backdropPath *string
 	var genres, keywords, productionCompanies, productionCountries, spokenLanguages []string
 	var networks, creators, directors, writers, castNames []string
+	var originCountriesJSON []byte
 	var budget, revenue *int64
 	var popularity, rating *float64
 	var imdbRating *float64
@@ -106,9 +110,11 @@ func (s *server) serveCatalogueTitle(w http.ResponseWriter, r *http.Request, kin
 		t.number_of_episodes, t.tmdb_votes, m.poster_path,
 		(SELECT i.path FROM catalog.image_links i WHERE i.kind=t.kind AND i.tmdb_id=t.tmdb_id
 		 AND i.role='backdrop' ORDER BY i.rank LIMIT 1), t.popularity, t.tmdb_rating,
-		t.runtime, t.number_of_seasons, round(m.imdb_rating::numeric,1)::double precision
+		t.runtime, t.number_of_seasons, round(m.imdb_rating::numeric,1)::double precision,
+		COALESCE(to_jsonb(t)->'origin_countries', '[]'::jsonb)
 		FROM catalog.titles t LEFT JOIN public.media_search_catalog m
 		ON m.media_type=t.kind AND m.tmdb_id=t.tmdb_id
+		AND m.media_uid=t.kind||'_'||t.tmdb_id
 		AND m.imdb_id IS NOT DISTINCT FROM t.imdb_id
 		WHERE t.kind=$1 AND t.tmdb_id=$2`, kind, id).Scan(
 		&title, &originalTitle, &language, &overview, &imdbID, &tvdbID, &releaseDate,
@@ -116,7 +122,7 @@ func (s *server) serveCatalogueTitle(w http.ResponseWriter, r *http.Request, kin
 		&spokenLanguages, &networks, &creators, &directors, &writers, &castNames,
 		&status, &typeName, &tagline, &homepage,
 		&budget, &revenue, &adult, &inProduction, &episodes, &votes, &posterPath,
-		&backdropPath, &popularity, &rating, &runtime, &seasons, &imdbRating,
+		&backdropPath, &popularity, &rating, &runtime, &seasons, &imdbRating, &originCountriesJSON,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -132,9 +138,6 @@ func (s *server) serveCatalogueTitle(w http.ResponseWriter, r *http.Request, kin
 		"id": id, "original_language": language,
 		"overview": overview, "genres": catalogueGenreDetails(genres, kind),
 		"production_countries": productionCountryDetails(productionCountries),
-	}
-	if imdbRating != nil {
-		body["imdb_rating"] = *imdbRating
 	}
 	if imdbRating != nil {
 		body["imdb_rating"] = *imdbRating
@@ -200,6 +203,10 @@ func (s *server) serveCatalogueTitle(w http.ResponseWriter, r *http.Request, kin
 		body["first_air_date"] = valueOrEmpty(releaseDate)
 		body["networks"] = namedValues(networks)
 		body["created_by"] = namedValues(creators)
+		var originCountries []string
+		if json.Unmarshal(originCountriesJSON, &originCountries) == nil && len(originCountries) > 0 {
+			body["origin_country"] = originCountries
+		}
 		if runtime != nil {
 			body["episode_run_time"] = []int{*runtime}
 		}
@@ -245,8 +252,27 @@ func (s *server) serveCatalogueTitle(w http.ResponseWriter, r *http.Request, kin
 	if kind == "movie" {
 		body["original_title"] = originalTitle
 	}
+	filterCatalogueFallbackExtras(body, r.URL.Query().Get("append_to_response"))
 	writeCatalogueFallback(w, body)
 	return true
+}
+
+func filterCatalogueFallbackExtras(body map[string]any, appendToResponse string) map[string]any {
+	if appendToResponse == "" || body == nil {
+		return body
+	}
+	asked := map[string]bool{}
+	for _, k := range strings.Split(appendToResponse, ",") {
+		if k != "" {
+			asked[k] = true
+		}
+	}
+	for _, k := range []string{"external_ids", "credits", "keywords", "images"} {
+		if !asked[k] {
+			delete(body, k)
+		}
+	}
+	return body
 }
 
 func (s *server) catalogueCredits(r *http.Request, imdbID string, directors, writers, castNames []string) (map[string]any, bool) {
@@ -425,7 +451,7 @@ func (s *server) serveCatalogueGenreList(w http.ResponseWriter, r *http.Request,
 		}
 		for _, id := range catalogueGenreIDs([]string{name}, kind) {
 			if _, ok := seen[id]; !ok {
-				genres = append(genres, map[string]any{"id": id, "name": name})
+				genres = append(genres, map[string]any{"id": id, "name": canonicalGenreDisplayName(kind, id, name)})
 				seen[id] = struct{}{}
 			}
 		}
@@ -442,6 +468,16 @@ func (s *server) serveCatalogueGenreList(w http.ResponseWriter, r *http.Request,
 	})
 	writeCatalogueFallback(w, map[string]any{"genres": genres})
 	return true
+}
+
+func canonicalGenreDisplayName(kind string, id int, raw string) string {
+	if kind == "movie" && id == 878 {
+		return "Science Fiction"
+	}
+	if kind == "tv" && id == 10765 {
+		return "Sci-Fi & Fantasy"
+	}
+	return raw
 }
 
 func (s *server) catalogueSeasonSummaries(r *http.Request, seriesIMDbID string) ([]map[string]any, bool) {
@@ -494,8 +530,7 @@ func catalogueSummaryCounts(seasons []map[string]any) (episodeCount, seasonCount
 
 func (s *server) serveCatalogueSeason(w http.ResponseWriter, r *http.Request, rawID, rawSeason string) bool {
 	unavailable := func() bool {
-		w.Header().Set("Cache-Control", "no-store")
-		http.Error(w, "catalogue unavailable", http.StatusServiceUnavailable)
+		writeCatalogueError(w, http.StatusServiceUnavailable, "catalogue unavailable")
 		return true
 	}
 	if s.pool == nil {

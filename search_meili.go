@@ -45,7 +45,10 @@ func newMeiliHTTPClientFromConfig(baseURL, searchKey string) (*MeiliHTTPClient, 
 	if strings.TrimSpace(searchKey) == "" {
 		return nil, errors.New("MEILI_SEARCH_KEY is required when MEILI_URL is set")
 	}
-	return newMeiliHTTPClient(baseURL, searchKey, &http.Client{Timeout: searchMeiliTimeout}), nil
+	return newMeiliHTTPClient(baseURL, searchKey, &http.Client{
+		Timeout:   searchMeiliTimeout,
+		Transport: newMeiliHTTPTransport(),
+	}), nil
 }
 
 func newMeiliHTTPClientFromEnv() (*MeiliHTTPClient, error) {
@@ -60,9 +63,22 @@ func newMeiliHTTPClientFromEnv() (*MeiliHTTPClient, error) {
 
 func newMeiliHTTPClient(baseURL, apiKey string, client *http.Client) *MeiliHTTPClient {
 	if client == nil {
-		client = &http.Client{Timeout: searchMeiliTimeout}
+		client = &http.Client{
+			Timeout:   searchMeiliTimeout,
+			Transport: newMeiliHTTPTransport(),
+		}
 	}
 	return &MeiliHTTPClient{baseURL: strings.TrimRight(baseURL, "/"), apiKey: apiKey, http: client}
+}
+
+func newMeiliHTTPTransport() *http.Transport {
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		cloned := base.Clone()
+		cloned.MaxIdleConns = 64
+		cloned.MaxIdleConnsPerHost = 64
+		return cloned
+	}
+	return &http.Transport{MaxIdleConns: 64, MaxIdleConnsPerHost: 64}
 }
 
 type meiliMultiSearchRequest struct {
@@ -70,12 +86,14 @@ type meiliMultiSearchRequest struct {
 }
 
 type meiliSearchRequest struct {
-	IndexUID              string  `json:"indexUid"`
-	Q                     string  `json:"q"`
-	Limit                 int     `json:"limit"`
-	ShowRankingScore      bool    `json:"showRankingScore,omitempty"`
-	RankingScoreThreshold float64 `json:"rankingScoreThreshold,omitempty"`
-	Filter                string  `json:"filter,omitempty"`
+	IndexUID                string  `json:"indexUid"`
+	Q                       string  `json:"q"`
+	Limit                   int     `json:"limit"`
+	ShowRankingScore        bool    `json:"showRankingScore,omitempty"`
+	ShowRankingScoreDetails bool    `json:"showRankingScoreDetails,omitempty"`
+	ShowMatchesPosition     bool    `json:"showMatchesPosition,omitempty"`
+	RankingScoreThreshold   float64 `json:"rankingScoreThreshold,omitempty"`
+	Filter                  string  `json:"filter,omitempty"`
 }
 
 type meiliMultiSearchResponse struct {
@@ -86,23 +104,45 @@ type meiliSearchResponse struct {
 	Hits []meiliHit `json:"hits"`
 }
 
+type meiliRankingScoreDetails struct {
+	Words *struct {
+		MatchingWords    int `json:"matchingWords"`
+		MaxMatchingWords int `json:"maxMatchingWords"`
+	} `json:"words"`
+	Typo *struct {
+		TypoCount int `json:"typoCount"`
+	} `json:"typo"`
+	AttributeRank *struct {
+		Score float64 `json:"score"`
+	} `json:"attributeRank"`
+}
+
+type meiliMatchPos struct {
+	Start  int `json:"start"`
+	Length int `json:"length"`
+}
+
 type meiliHit struct {
-	ID                    string   `json:"id"`
-	TMDBID                int64    `json:"tmdb_id"`
-	IMDbID                string   `json:"imdb_id"`
-	MediaType             string   `json:"media_type"`
-	Title                 string   `json:"title"`
-	Name                  string   `json:"name"`
-	ReleaseYear           int      `json:"release_year"`
-	PosterPath            string   `json:"poster_path"`
-	Genres                []string `json:"genres"`
-	OriginalLanguage      string   `json:"original_language"`
-	IMDbRating            *float64 `json:"imdb_rating"`
-	RTScore               *int     `json:"rt_score"`
-	MetaScore             *int     `json:"meta_score"`
-	TMDBRating            *float64 `json:"tmdb_rating"`
-	ConsensusQualityScore *float64 `json:"consensus_quality_score"`
-	RankingScore          float64  `json:"_rankingScore"`
+	ID                    string                     `json:"id"`
+	TMDBID                int64                      `json:"tmdb_id"`
+	IMDbID                string                     `json:"imdb_id"`
+	MediaType             string                     `json:"media_type"`
+	Title                 string                     `json:"title"`
+	OriginalTitle         string                     `json:"original_title"`
+	Name                  string                     `json:"name"`
+	ReleaseYear           int                        `json:"release_year"`
+	PosterPath            string                     `json:"poster_path"`
+	Genres                []string                   `json:"genres"`
+	OriginalLanguage      string                     `json:"original_language"`
+	IMDbRating            *float64                   `json:"imdb_rating"`
+	RTScore               *int                       `json:"rt_score"`
+	MetaScore             *int                       `json:"meta_score"`
+	TMDBRating            *float64                   `json:"tmdb_rating"`
+	ConsensusQualityScore *float64                   `json:"consensus_quality_score"`
+	SearchRankScore       float64                    `json:"search_rank_score"`
+	RankingScore          float64                    `json:"_rankingScore"`
+	RankingScoreDetails   *meiliRankingScoreDetails  `json:"_rankingScoreDetails"`
+	MatchesPosition       map[string][]meiliMatchPos `json:"_matchesPosition"`
 }
 
 // MultiSearch performs one authenticated /multi-search request and returns
@@ -134,7 +174,7 @@ func (c *MeiliHTTPClient) MultiSearch(ctx context.Context, queries []MeiliQuery)
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return MeiliResult{}, errors.New("meilisearch request failed")
+		return MeiliResult{}, classifyMeiliTransportError(ctx, err, "meilisearch request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -142,7 +182,7 @@ func (c *MeiliHTTPClient) MultiSearch(ctx context.Context, queries []MeiliQuery)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, meiliMaxResponseBytes+1))
 	if err != nil {
-		return MeiliResult{}, errors.New("meilisearch response could not be read")
+		return MeiliResult{}, classifyMeiliTransportError(ctx, err, "meilisearch response could not be read")
 	}
 	if len(data) > meiliMaxResponseBytes {
 		return MeiliResult{}, errors.New("meilisearch response exceeded size limit")
@@ -188,8 +228,14 @@ func encodeMeiliQuery(query MeiliQuery) (meiliSearchRequest, error) {
 		filter = strings.Join(parts, " AND ")
 	}
 	return meiliSearchRequest{
-		IndexUID: query.Target, Q: query.Query, Limit: query.Limit, ShowRankingScore: query.ShowScore,
-		RankingScoreThreshold: query.ScoreThreshold, Filter: filter,
+		IndexUID:                query.Target,
+		Q:                       query.Query,
+		Limit:                   query.Limit,
+		ShowRankingScore:        query.ShowScore,
+		ShowRankingScoreDetails: query.ShowScore && query.ShowScoreDetails && query.Target == "media",
+		ShowMatchesPosition:     query.ShowScore && query.ShowScoreDetails && query.Target == "media",
+		RankingScoreThreshold:   query.ScoreThreshold,
+		Filter:                  filter,
 	}, nil
 }
 
@@ -207,6 +253,7 @@ func mapMeiliHits(hits []meiliHit, people bool) []SearchHit {
 			mapped.IMDbID = hit.IMDbID
 			mapped.MediaType = hit.MediaType
 			mapped.Title = hit.Title
+			mapped.OriginalTitle = hit.OriginalTitle
 			mapped.ReleaseYear = hit.ReleaseYear
 			mapped.PosterPath = hit.PosterPath
 			mapped.Genres = append([]string(nil), hit.Genres...)
@@ -216,6 +263,26 @@ func mapMeiliHits(hits []meiliHit, people bool) []SearchHit {
 			mapped.MetaScore = intValue(hit.MetaScore)
 			mapped.TMDBRating = float64Value(hit.TMDBRating)
 			mapped.ConsensusQualityScore = float64Value(hit.ConsensusQualityScore)
+			mapped.RankScore = hit.SearchRankScore
+			if hit.RankingScoreDetails != nil {
+				if hit.RankingScoreDetails.Words != nil {
+					mapped.MatchedWords = hit.RankingScoreDetails.Words.MatchingWords
+					mapped.MaxQueryWords = hit.RankingScoreDetails.Words.MaxMatchingWords
+				}
+				if hit.RankingScoreDetails.Typo != nil {
+					mapped.TypoCount = hit.RankingScoreDetails.Typo.TypoCount
+				}
+				if hit.RankingScoreDetails.AttributeRank != nil {
+					mapped.AttributeRank = hit.RankingScoreDetails.AttributeRank.Score
+				}
+			}
+			if hit.MatchesPosition != nil {
+				mapped.HasMatchInfo = true
+				mapped.MatchedInTitle = len(hit.MatchesPosition["title"]) > 0 ||
+					len(hit.MatchesPosition["original_title"]) > 0 ||
+					len(hit.MatchesPosition["alt_titles"]) > 0
+				mapped.MatchedInAlias = len(hit.MatchesPosition["alt_titles"]) > 0
+			}
 		}
 		result = append(result, mapped)
 	}
@@ -286,4 +353,14 @@ func (g *coldSearchRateGate) AllowCold(ip string) bool {
 	client.count++
 	g.clients[ip] = client
 	return true
+}
+
+func classifyMeiliTransportError(ctx context.Context, err error, fallback string) error {
+	if errors.Is(err, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		return fmt.Errorf("%s: %w", fallback, context.DeadlineExceeded)
+	}
+	if errors.Is(err, context.Canceled) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled)) {
+		return fmt.Errorf("%s: %w", fallback, context.Canceled)
+	}
+	return errors.New(fallback)
 }

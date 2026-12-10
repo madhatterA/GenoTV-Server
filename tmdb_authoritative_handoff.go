@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -75,6 +76,49 @@ func tmdbAuthorityRequestScope(path string, q url.Values) (tmdbAuthorityScope, b
 	return tmdbAuthorityScope{}, false
 }
 
+func supersetTMDBAuthorityScope(scope tmdbAuthorityScope, q url.Values) (tmdbAuthorityScope, bool) {
+	if extrasAsked(q)["images"] || q.Get("include_image_language") != "" {
+		return tmdbAuthorityScope{}, false
+	}
+	superset := scope
+	if scope.EntityKind == "movie" || scope.EntityKind == "tv" {
+		if strings.Contains(scope.ScopeKey, "images") {
+			return tmdbAuthorityScope{}, false
+		}
+		parsed, err := url.ParseQuery(scope.ScopeKey)
+		if err != nil {
+			return tmdbAuthorityScope{}, false
+		}
+		appendProfile := parsed.Get("append_to_response")
+		if appendProfile == "" {
+			appendProfile = "external_ids,credits,keywords,images"
+		} else {
+			appendProfile += ",images"
+		}
+		parsed.Set("append_to_response", appendProfile)
+		superset.ScopeKey = parsed.Encode()
+		return superset, true
+	}
+	if scope.EntityKind == "season" || scope.EntityKind == "episode" || scope.EntityKind == "person" {
+		if scope.ScopeKey == "" {
+			superset.ScopeKey = "append_to_response=images"
+			return superset, true
+		}
+		parsed, err := url.ParseQuery(scope.ScopeKey)
+		if err != nil || strings.Contains(","+parsed.Get("append_to_response")+",", ",images,") {
+			return tmdbAuthorityScope{}, false
+		}
+		if cur := parsed.Get("append_to_response"); cur == "" {
+			parsed.Set("append_to_response", "images")
+		} else {
+			parsed.Set("append_to_response", cur+",images")
+		}
+		superset.ScopeKey = parsed.Encode()
+		return superset, true
+	}
+	return tmdbAuthorityScope{}, false
+}
+
 // serveTMDBAuthoritativeRecord is an offline strict read. It does not consult
 // the expiring HTTP cache and never starts a provider request.
 func (s *server) serveTMDBAuthoritativeRecord(w http.ResponseWriter, r *http.Request, path string) bool {
@@ -89,13 +133,27 @@ func (s *server) serveTMDBAuthoritativeRecord(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return false
 	}
+	recordScope := scope
 	var body []byte
 	var fetchedAt time.Time
-	err := s.pool.QueryRow(r.Context(), `SELECT response,fetched_at FROM catalog.tmdb_authoritative_records
+	queryRecord := func(sc tmdbAuthorityScope) error {
+		return s.pool.QueryRow(r.Context(), `SELECT response,fetched_at FROM catalog.tmdb_authoritative_records
 WHERE entity_kind=$1 AND tmdb_id=$2 AND season_number=$3 AND episode_number=$4
-AND endpoint=$5 AND locale=$6 AND scope_key=$7`, scope.EntityKind, scope.TMDBID,
-		normalizedSeason(scope), normalizedEpisode(scope), scope.Endpoint, scope.Locale, scope.ScopeKey).Scan(&body, &fetchedAt)
-	if err == pgx.ErrNoRows {
+AND endpoint=$5 AND locale=$6 AND scope_key=$7`, sc.EntityKind, sc.TMDBID,
+			normalizedSeason(sc), normalizedEpisode(sc), sc.Endpoint, sc.Locale, sc.ScopeKey).Scan(&body, &fetchedAt)
+	}
+	err := queryRecord(recordScope)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if superset, hasSuperset := supersetTMDBAuthorityScope(scope, r.URL.Query()); hasSuperset {
+			if supErr := queryRecord(superset); supErr == nil {
+				recordScope = superset
+				err = nil
+			} else if !errors.Is(supErr, pgx.ErrNoRows) {
+				err = supErr
+			}
+		}
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
 		return false
 	}
 	if err != nil {
@@ -116,17 +174,21 @@ AND endpoint=$5 AND locale=$6 AND scope_key=$7`, scope.EntityKind, scope.TMDBID,
 			return true
 		}
 	}
-	if err := s.hydrateTMDBArtworkPaths(r.Context(), scope, document, extrasAsked(r.URL.Query())["images"]); err != nil {
+	asked := extrasAsked(r.URL.Query())
+	if err := s.hydrateTMDBArtworkPaths(r.Context(), recordScope, document, asked["images"]); err != nil {
 		if s.log != nil {
 			s.log.Error("authoritative artwork read failed", "kind", scope.EntityKind, "id", scope.TMDBID, "err", err)
 		}
 		writeCatalogueError(w, http.StatusServiceUnavailable, "catalogue unavailable")
 		return true
 	}
+	if !asked["images"] && scope.EntityKind != "movie" && scope.EntityKind != "tv" {
+		delete(document, "images")
+	}
 	body, _ = json.Marshal(document)
 	gz := gzipBytes(body)
 	if scope.EntityKind == "movie" || scope.EntityKind == "tv" {
-		gz, _ = serveVariant(gz, extrasAsked(r.URL.Query()))
+		gz, _ = serveVariant(gz, asked)
 		kind, id := scope.EntityKind, int(scope.TMDBID)
 		gz, _ = withCatalogueIMDbRating(gz, s.currentCatalogueIMDbRating(r.Context(), kind, id))
 	}
@@ -139,52 +201,61 @@ AND endpoint=$5 AND locale=$6 AND scope_key=$7`, scope.EntityKind, scope.TMDBID,
 func (s *server) overlayTMDBCanonicalEmptyValues(ctx context.Context, scope tmdbAuthorityScope, document map[string]json.RawMessage) error {
 	var raw []byte
 	if err := s.pool.QueryRow(ctx, `SELECT to_jsonb(t) FROM catalog.titles t WHERE kind=$1 AND tmdb_id=$2`, scope.EntityKind, scope.TMDBID).Scan(&raw); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
 		return err
 	}
 	var canonical map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &canonical); err != nil {
 		return err
 	}
-	for _, spec := range tmdbScalarSpecs {
-		responseField := spec.key
-		if scope.EntityKind == "tv" {
-			switch spec.key {
-			case "title":
-				responseField = "name"
-			case "original_title":
-				responseField = "original_name"
-			case "release_date":
-				responseField = "first_air_date"
-			case "runtime":
-				responseField = "episode_run_time"
+	defaultKeywordKey := "keywords"
+	if scope.EntityKind == "tv" {
+		defaultKeywordKey = "results"
+	}
+	if scope.Locale == "en-US" {
+		for _, spec := range tmdbScalarSpecs {
+			responseField := spec.key
+			if scope.EntityKind == "tv" {
+				switch spec.key {
+				case "title":
+					responseField = "name"
+				case "original_title":
+					responseField = "original_name"
+				case "release_date":
+					responseField = "first_air_date"
+				case "runtime":
+					responseField = "episode_run_time"
+				}
 			}
+			providerValue, present := document[responseField]
+			if !present || !tmdbRawExplicitEmpty(providerValue) {
+				continue
+			}
+			canonicalValue := canonical[spec.column]
+			if len(canonicalValue) == 0 || tmdbRawExplicitEmpty(canonicalValue) {
+				continue
+			}
+			value, err := decodeCanonicalTMDBScalar(canonicalValue, spec.kind)
+			if err != nil {
+				return err
+			}
+			var encoded []byte
+			if scope.EntityKind == "tv" && spec.key == "runtime" {
+				encoded, err = json.Marshal([]any{value})
+			} else {
+				encoded, err = tmdbCanonicalResponseValue(value, spec.kind, providerValue, defaultKeywordKey)
+			}
+			if err != nil {
+				return err
+			}
+			document[responseField] = encoded
 		}
-		providerValue, present := document[responseField]
-		if !present || !tmdbRawExplicitEmpty(providerValue) {
-			continue
-		}
-		canonicalValue := canonical[spec.column]
-		if len(canonicalValue) == 0 || tmdbRawExplicitEmpty(canonicalValue) {
-			continue
-		}
-		value, err := decodeCanonicalTMDBScalar(canonicalValue, spec.kind)
-		if err != nil {
-			return err
-		}
-		var encoded []byte
-		if scope.EntityKind == "tv" && spec.key == "runtime" {
-			encoded, err = json.Marshal([]any{value})
-		} else {
-			encoded, err = tmdbCanonicalResponseValue(value, spec.kind, providerValue)
-		}
-		if err != nil {
-			return err
-		}
-		document[responseField] = encoded
 	}
 	if linksRaw, ok := document["external_ids"]; ok {
 		var links map[string]json.RawMessage
-		if json.Unmarshal(linksRaw, &links) == nil {
+		if json.Unmarshal(linksRaw, &links) == nil && links != nil {
 			for _, field := range []string{"imdb_id", "tvdb_id"} {
 				value, present := links[field]
 				if !present || !tmdbRawExplicitEmpty(value) {
@@ -221,16 +292,24 @@ func tmdbRawExplicitEmpty(raw json.RawMessage) bool {
 	case []any:
 		return len(normalized) == 0
 	case map[string]any:
+		if len(normalized) == 0 {
+			return true
+		}
 		for _, key := range []string{"keywords", "results"} {
-			if values, ok := normalized[key].([]any); ok && len(values) == 0 {
-				return true
+			if rawVal, exists := normalized[key]; exists {
+				if rawVal == nil {
+					return true
+				}
+				if values, ok := rawVal.([]any); ok && len(values) == 0 {
+					return true
+				}
 			}
 		}
 	}
 	return false
 }
 
-func tmdbCanonicalResponseValue(value any, kind string, providerValue json.RawMessage) ([]byte, error) {
+func tmdbCanonicalResponseValue(value any, kind string, providerValue json.RawMessage, defaultKeywordKey string) ([]byte, error) {
 	if kind == "named_array" || kind == "language_array" || kind == "keywords" {
 		values, ok := value.([]string)
 		if !ok {
@@ -247,8 +326,13 @@ func tmdbCanonicalResponseValue(value any, kind string, providerValue json.RawMe
 		if kind == "keywords" {
 			var section map[string]json.RawMessage
 			if json.Unmarshal(providerValue, &section) == nil {
-				resultKey := "keywords"
-				if _, ok := section[resultKey]; !ok {
+				if section == nil {
+					section = map[string]json.RawMessage{}
+				}
+				resultKey := defaultKeywordKey
+				if _, ok := section["keywords"]; ok {
+					resultKey = "keywords"
+				} else if _, ok := section["results"]; ok {
 					resultKey = "results"
 				}
 				section[resultKey], _ = json.Marshal(items)
@@ -269,6 +353,150 @@ func decodeCanonicalTMDBScalar(raw json.RawMessage, kind string) (any, error) {
 		return values, nil
 	}
 	return decodeTMDBScalar(raw, kind)
+}
+
+func (s *server) loadPreferredPersonProfiles(ctx context.Context, ids []int64) (map[int64]string, error) {
+	profiles := map[int64]string{}
+	if len(ids) == 0 {
+		return profiles, nil
+	}
+	rows, err := s.pool.Query(ctx, `SELECT DISTINCT ON (tmdb_id) tmdb_id,path FROM catalog.tmdb_artwork_paths
+WHERE entity_kind='person' AND role='profile' AND preferred AND tmdb_id=ANY($1::bigint[])
+ORDER BY tmdb_id,observed_at DESC,path`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var personID int64
+		var path string
+		if err := rows.Scan(&personID, &path); err != nil {
+			return nil, err
+		}
+		profiles[personID] = path
+	}
+	return profiles, rows.Err()
+}
+
+func collectPersonIDsNeedingProfile(people []map[string]json.RawMessage, ids []int64) []int64 {
+	for _, person := range people {
+		if value, present := person["profile_path"]; present && !tmdbRawExplicitEmpty(value) {
+			continue
+		}
+		var personID int64
+		if json.Unmarshal(person["id"], &personID) == nil && personID > 0 {
+			ids = append(ids, personID)
+		}
+	}
+	return ids
+}
+
+func applyPersonProfiles(people []map[string]json.RawMessage, profiles map[int64]string) {
+	for _, person := range people {
+		if value, present := person["profile_path"]; present && !tmdbRawExplicitEmpty(value) {
+			continue
+		}
+		var personID int64
+		if json.Unmarshal(person["id"], &personID) == nil {
+			if path := profiles[personID]; path != "" {
+				value, _ := json.Marshal(path)
+				person["profile_path"] = value
+			}
+		}
+	}
+}
+
+func (s *server) hydrateTMDBCollectionArtwork(ctx context.Context, document map[string]json.RawMessage) error {
+	raw, ok := document["belongs_to_collection"]
+	if !ok || tmdbRawExplicitEmpty(raw) {
+		return nil
+	}
+	var coll map[string]json.RawMessage
+	if json.Unmarshal(raw, &coll) != nil || coll == nil {
+		return nil
+	}
+	var collID int64
+	if json.Unmarshal(coll["id"], &collID) != nil || collID <= 0 {
+		return nil
+	}
+	rows, err := s.pool.Query(ctx, `SELECT DISTINCT ON (role) role,path FROM catalog.tmdb_artwork_paths
+WHERE entity_kind='collection' AND tmdb_id=$1 AND season_number=-1 AND episode_number=-1 AND role IN ('poster','backdrop') AND preferred
+ORDER BY role,observed_at DESC,path`, collID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var role, path string
+		if err := rows.Scan(&role, &path); err != nil {
+			return err
+		}
+		key := role + "_path"
+		if value, present := coll[key]; !present || tmdbRawExplicitEmpty(value) {
+			coll[key], _ = json.Marshal(path)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	document["belongs_to_collection"], _ = json.Marshal(coll)
+	return nil
+}
+
+func (s *server) hydrateTMDBSeasonPosters(ctx context.Context, tvID int64, document map[string]json.RawMessage) error {
+	raw, ok := document["seasons"]
+	if !ok {
+		return nil
+	}
+	var seasons []map[string]json.RawMessage
+	if json.Unmarshal(raw, &seasons) != nil {
+		return nil
+	}
+	need := make([]int32, 0, len(seasons))
+	for _, season := range seasons {
+		if value, present := season["poster_path"]; present && !tmdbRawExplicitEmpty(value) {
+			continue
+		}
+		var sn int
+		if json.Unmarshal(season["season_number"], &sn) == nil && sn >= 0 {
+			need = append(need, int32(sn))
+		}
+	}
+	if len(need) == 0 {
+		return nil
+	}
+	rows, err := s.pool.Query(ctx, `SELECT DISTINCT ON (season_number) season_number,path FROM catalog.tmdb_artwork_paths
+WHERE entity_kind='season' AND tmdb_id=$1 AND season_number=ANY($2::integer[]) AND episode_number=-1 AND role='poster' AND preferred
+ORDER BY season_number,observed_at DESC,path`, tvID, need)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	posters := map[int]string{}
+	for rows.Next() {
+		var sn int
+		var path string
+		if err := rows.Scan(&sn, &path); err != nil {
+			return err
+		}
+		posters[sn] = path
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, season := range seasons {
+		if value, present := season["poster_path"]; present && !tmdbRawExplicitEmpty(value) {
+			continue
+		}
+		var sn int
+		if json.Unmarshal(season["season_number"], &sn) == nil {
+			if path := posters[sn]; path != "" {
+				season["poster_path"], _ = json.Marshal(path)
+			}
+		}
+	}
+	document["seasons"], _ = json.Marshal(seasons)
+	return nil
 }
 
 func (s *server) hydrateTMDBArtworkPaths(ctx context.Context, scope tmdbAuthorityScope, document map[string]json.RawMessage, includeAlternatives bool) error {
@@ -313,62 +541,51 @@ ORDER BY role,preferred DESC,observed_at DESC,path`, entity, id, season, episode
 			}
 		}
 	}
-	if raw, ok := document["credits"]; ok {
-		var credits map[string]json.RawMessage
-		if json.Unmarshal(raw, &credits) == nil {
-			ids := []int64{}
-			for _, key := range []string{"cast", "crew", "guest_stars"} {
-				var people []map[string]json.RawMessage
-				if json.Unmarshal(credits[key], &people) != nil {
-					continue
-				}
-				for _, person := range people {
-					var personID int64
-					if json.Unmarshal(person["id"], &personID) == nil && personID > 0 {
-						ids = append(ids, personID)
-					}
-				}
-			}
-			if len(ids) != 0 {
-				rows, err := s.pool.Query(ctx, `SELECT DISTINCT ON (tmdb_id) tmdb_id,path FROM catalog.tmdb_artwork_paths
-WHERE entity_kind='person' AND role='profile' AND preferred AND tmdb_id=ANY($1::bigint[])
-ORDER BY tmdb_id,observed_at DESC,path`, ids)
+	if entity == "movie" {
+		if err := s.hydrateTMDBCollectionArtwork(ctx, document); err != nil {
+			return err
+		}
+	}
+	if entity == "tv" {
+		if err := s.hydrateTMDBSeasonPosters(ctx, id, document); err != nil {
+			return err
+		}
+		if raw, ok := document["created_by"]; ok {
+			var creators []map[string]json.RawMessage
+			if json.Unmarshal(raw, &creators) == nil {
+				ids := collectPersonIDsNeedingProfile(creators, nil)
+				profiles, err := s.loadPreferredPersonProfiles(ctx, ids)
 				if err != nil {
 					return err
 				}
-				profiles := map[int64]string{}
-				for rows.Next() {
-					var personID int64
-					var path string
-					if err := rows.Scan(&personID, &path); err != nil {
-						rows.Close()
-						return err
-					}
-					profiles[personID] = path
+				if len(profiles) > 0 {
+					applyPersonProfiles(creators, profiles)
+					document["created_by"], _ = json.Marshal(creators)
 				}
-				if err := rows.Err(); err != nil {
-					rows.Close()
-					return err
+			}
+		}
+	}
+	if raw, ok := document["credits"]; ok {
+		var credits map[string]json.RawMessage
+		if json.Unmarshal(raw, &credits) == nil {
+			var ids []int64
+			for _, key := range []string{"cast", "crew", "guest_stars"} {
+				var people []map[string]json.RawMessage
+				if json.Unmarshal(credits[key], &people) == nil {
+					ids = collectPersonIDsNeedingProfile(people, ids)
 				}
-				rows.Close()
+			}
+			profiles, err := s.loadPreferredPersonProfiles(ctx, ids)
+			if err != nil {
+				return err
+			}
+			if len(profiles) > 0 {
 				for _, key := range []string{"cast", "crew", "guest_stars"} {
 					var people []map[string]json.RawMessage
-					if json.Unmarshal(credits[key], &people) != nil {
-						continue
+					if json.Unmarshal(credits[key], &people) == nil {
+						applyPersonProfiles(people, profiles)
+						credits[key], _ = json.Marshal(people)
 					}
-					for _, person := range people {
-						if _, present := person["profile_path"]; present {
-							continue
-						}
-						var personID int64
-						if json.Unmarshal(person["id"], &personID) == nil {
-							if path := profiles[personID]; path != "" {
-								value, _ := json.Marshal(path)
-								person["profile_path"] = value
-							}
-						}
-					}
-					credits[key], _ = json.Marshal(people)
 				}
 				document["credits"], _ = json.Marshal(credits)
 			}
@@ -377,57 +594,62 @@ ORDER BY tmdb_id,observed_at DESC,path`, ids)
 	if raw, ok := document["episodes"]; ok {
 		var episodes []map[string]json.RawMessage
 		if json.Unmarshal(raw, &episodes) == nil {
-			ids := []int64{}
-			for _, episode := range episodes {
-				var guests []map[string]json.RawMessage
-				if json.Unmarshal(episode["guest_stars"], &guests) != nil {
-					continue
-				}
-				for _, guest := range guests {
-					var personID int64
-					if json.Unmarshal(guest["id"], &personID) == nil && personID > 0 {
-						ids = append(ids, personID)
+			var ids []int64
+			var epNumbers []int32
+			for _, ep := range episodes {
+				if value, present := ep["still_path"]; !present || tmdbRawExplicitEmpty(value) {
+					var en int
+					if json.Unmarshal(ep["episode_number"], &en) == nil && en >= 0 {
+						epNumbers = append(epNumbers, int32(en))
 					}
 				}
+				var guests []map[string]json.RawMessage
+				if json.Unmarshal(ep["guest_stars"], &guests) == nil {
+					ids = collectPersonIDsNeedingProfile(guests, ids)
+				}
 			}
-			if len(ids) != 0 {
-				rows, err := s.pool.Query(ctx, `SELECT DISTINCT ON (tmdb_id) tmdb_id,path FROM catalog.tmdb_artwork_paths WHERE entity_kind='person' AND role='profile' AND preferred AND tmdb_id=ANY($1::bigint[]) ORDER BY tmdb_id,observed_at DESC,path`, ids)
+			stills := map[int]string{}
+			if len(epNumbers) > 0 && season >= 0 {
+				sRows, err := s.pool.Query(ctx, `SELECT DISTINCT ON (episode_number) episode_number,path FROM catalog.tmdb_artwork_paths
+WHERE entity_kind='episode' AND tmdb_id=$1 AND season_number=$2 AND episode_number=ANY($3::integer[]) AND role='still' AND preferred
+ORDER BY episode_number,observed_at DESC,path`, id, season, epNumbers)
 				if err != nil {
 					return err
 				}
-				profiles := map[int64]string{}
-				for rows.Next() {
-					var personID int64
+				for sRows.Next() {
+					var en int
 					var path string
-					if err := rows.Scan(&personID, &path); err != nil {
-						rows.Close()
+					if err := sRows.Scan(&en, &path); err != nil {
+						sRows.Close()
 						return err
 					}
-					profiles[personID] = path
+					stills[en] = path
 				}
-				if err := rows.Err(); err != nil {
-					rows.Close()
+				if err := sRows.Err(); err != nil {
+					sRows.Close()
 					return err
 				}
-				rows.Close()
-				for _, episode := range episodes {
-					var guests []map[string]json.RawMessage
-					if json.Unmarshal(episode["guest_stars"], &guests) != nil {
-						continue
-					}
-					for _, guest := range guests {
-						if _, present := guest["profile_path"]; present {
-							continue
-						}
-						var personID int64
-						if json.Unmarshal(guest["id"], &personID) == nil {
-							if path := profiles[personID]; path != "" {
-								value, _ := json.Marshal(path)
-								guest["profile_path"] = value
+				sRows.Close()
+			}
+			profiles, err := s.loadPreferredPersonProfiles(ctx, ids)
+			if err != nil {
+				return err
+			}
+			if len(profiles) > 0 || len(stills) > 0 {
+				for _, ep := range episodes {
+					if value, present := ep["still_path"]; !present || tmdbRawExplicitEmpty(value) {
+						var en int
+						if json.Unmarshal(ep["episode_number"], &en) == nil {
+							if path := stills[en]; path != "" {
+								ep["still_path"], _ = json.Marshal(path)
 							}
 						}
 					}
-					episode["guest_stars"], _ = json.Marshal(guests)
+					var guests []map[string]json.RawMessage
+					if json.Unmarshal(ep["guest_stars"], &guests) == nil && len(profiles) > 0 {
+						applyPersonProfiles(guests, profiles)
+						ep["guest_stars"], _ = json.Marshal(guests)
+					}
 				}
 				document["episodes"], _ = json.Marshal(episodes)
 			}

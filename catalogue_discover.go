@@ -27,34 +27,39 @@ func NewCatalogueDiscoverHandler(discover http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		kind := r.PathValue("kind")
 		if kind != "movie" && kind != "tv" {
-			http.NotFound(w, r)
+			writeCatalogueError(w, http.StatusNotFound, "not found")
 			return
 		}
 		query, err := translateCatalogueDiscoverQuery(kind, r.URL.Query())
 		if err != nil {
-			http.Error(w, "unsupported catalogue discover filter", http.StatusBadRequest)
+			writeCatalogueError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		request := httptest.NewRequest(http.MethodGet, "/api/discover?"+query.Encode(), nil).WithContext(r.Context())
 		recorder := httptest.NewRecorder()
 		discover.ServeHTTP(recorder, request)
 		if recorder.Code != http.StatusOK {
-			for key, values := range recorder.Header() {
-				for _, value := range values {
-					w.Header().Add(key, value)
-				}
+			var upstreamErr struct {
+				Error string `json:"error"`
 			}
-			w.WriteHeader(recorder.Code)
-			_, _ = w.Write(recorder.Body.Bytes())
+			msg := "catalogue discover unavailable"
+			if json.Unmarshal(recorder.Body.Bytes(), &upstreamErr) == nil && upstreamErr.Error != "" {
+				msg = upstreamErr.Error
+			}
+			writeCatalogueError(w, recorder.Code, msg)
 			return
 		}
 		var response discoverResponse
 		if json.Unmarshal(recorder.Body.Bytes(), &response) != nil {
-			http.Error(w, "invalid discover response", http.StatusBadGateway)
+			writeCatalogueError(w, http.StatusBadGateway, "invalid discover response")
 			return
 		}
 		dates := map[int64]string(nil)
 		if lookup, ok := discover.(DiscoverDateLookup); ok {
+			if r.Context().Err() != nil {
+				writeCatalogueError(w, http.StatusServiceUnavailable, "catalogue dates unavailable")
+				return
+			}
 			ids := make([]int64, 0, len(response.Results))
 			for _, hit := range response.Results {
 				if hit.TMDBID > 0 {
@@ -64,7 +69,7 @@ func NewCatalogueDiscoverHandler(discover http.Handler) http.Handler {
 			var err error
 			dates, err = lookup.LookupDiscoverDates(r.Context(), kind, ids)
 			if err != nil {
-				http.Error(w, "catalogue dates unavailable", http.StatusServiceUnavailable)
+				writeCatalogueError(w, http.StatusServiceUnavailable, "catalogue dates unavailable")
 				return
 			}
 		}
@@ -81,8 +86,14 @@ func NewCatalogueDiscoverHandler(discover http.Handler) http.Handler {
 			if hit.OriginalLanguage != "" {
 				row["original_language"] = hit.OriginalLanguage
 			}
-			if hit.TMDBRating != 0 {
+			if hit.TMDBRating > 0 {
 				row["vote_average"] = hit.TMDBRating
+			}
+			if hit.TMDBVotes > 0 {
+				row["vote_count"] = hit.TMDBVotes
+			}
+			if hit.TMDBPopularity > 0 {
+				row["popularity"] = hit.TMDBPopularity
 			}
 			if kind == "tv" {
 				row["name"] = hit.Title
@@ -211,10 +222,10 @@ func catalogueGenreIDs(genres []string, kind string) []int {
 		for _, genre := range genres {
 			matched := strings.EqualFold(genre, name)
 			if kind == "movie" && id == 878 {
-				matched = strings.EqualFold(genre, "Science Fiction")
+				matched = strings.EqualFold(genre, "Science Fiction") || strings.EqualFold(genre, "Sci-Fi")
 			}
 			if kind == "tv" && id == 10765 {
-				matched = strings.EqualFold(genre, "Sci-Fi & Fantasy")
+				matched = strings.EqualFold(genre, "Sci-Fi & Fantasy") || strings.EqualFold(genre, "Sci-Fi")
 			}
 			if matched {
 				ids = append(ids, id)

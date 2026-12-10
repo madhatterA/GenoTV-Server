@@ -29,11 +29,16 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Install temporary PostgreSQL test binaries
         run: |
           sudo apt-get update
           sudo apt-get install -y postgresql
           echo "PG_BIN=$(find /usr/lib/postgresql -mindepth 2 -maxdepth 2 -type d -name bin | sort -V | tail -n 1)" >> "$GITHUB_ENV"
       - run: go vet ./...
-      - run: go test -race ./...
-      - run: go build ./...
+      - run: GOOS=linux GOARCH=amd64 go vet ./...
+      - run: go test -count=1 -race ./...
+      - run: go build -o /dev/null .
+      - run: python3 -m unittest discover -v -s . -p 'test_*.py'

@@ -12,8 +12,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -98,7 +100,9 @@ func (h *discoverHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		searchError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	useArchive := query.IncludeArchive || query.KeywordName != "" || query.Page > 5 || h.meili == nil || query.OriginCountry != "" || query.ProductionCountry != ""
+	useArchive := query.IncludeArchive || query.KeywordName != "" || query.Page > 5 || h.meili == nil ||
+		query.OriginCountry != "" || query.ProductionCountry != "" ||
+		len(query.Genres) > 0 || query.Sort == "popular" || query.Sort == "top_rated"
 	var result DiscoverResult
 	source := "meili"
 	if !useArchive {
@@ -108,6 +112,10 @@ func (h *discoverHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		useArchive = err != nil || len(result.Items) < query.PageSize
 	}
 	if useArchive {
+		if r.Context().Err() != nil {
+			searchError(w, http.StatusServiceUnavailable, "search backend unavailable")
+			return
+		}
 		if h.archive == nil {
 			searchError(w, http.StatusServiceUnavailable, "search backend unavailable")
 			return
@@ -442,13 +450,13 @@ func isCanonicalDiscoverGenre(value string) bool {
 func meiliDiscoverSort(sortBy string) []string {
 	switch sortBy {
 	case "top_rated":
-		return []string{"consensus_quality_score:desc", "search_rank_score:desc"}
+		return []string{"tmdb_rating:desc", "tmdb_votes:desc", "search_rank_score:desc"}
 	case "newest":
 		return []string{"release_year:desc", "search_rank_score:desc"}
 	case "imdb":
 		return []string{"imdb_rating:desc", "search_rank_score:desc"}
 	default:
-		return []string{"search_rank_score:desc"}
+		return []string{"tmdb_popularity:desc", "search_rank_score:desc"}
 	}
 }
 
@@ -502,30 +510,212 @@ func (c *MeiliHTTPClient) Discover(ctx context.Context, query DiscoverQuery) (Di
 	return DiscoverResult{Items: items, Total: decoded.Total, Facets: DiscoverFacets{Genres: decoded.Facets["genres"], Decade: decoded.Facets["decade"], OriginalLanguage: decoded.Facets["original_language"]}}, nil
 }
 
-type postgresDiscoverRepository struct{ pool *pgxpool.Pool }
+const maxDiscoverCountCacheEntries = 2048
+
+type postgresDiscoverRepository struct {
+	pool        *pgxpool.Pool
+	now         func() time.Time
+	workSem     chan struct{}
+	revMu       sync.Mutex
+	revChecked  bool
+	hasRevTable bool
+	countMu     sync.Mutex
+	cachedRev   int64
+	countCache  map[string]int64
+}
 
 func newPostgresDiscoverRepository(pool *pgxpool.Pool) *postgresDiscoverRepository {
-	return &postgresDiscoverRepository{pool: pool}
+	return newPostgresDiscoverRepositoryWithConcurrency(pool, defaultColdDBConcurrency)
 }
+
+func newPostgresDiscoverRepositoryWithConcurrency(pool *pgxpool.Pool, maxConcurrent int) *postgresDiscoverRepository {
+	if maxConcurrent <= 0 {
+		maxConcurrent = defaultColdDBConcurrency
+	}
+	return &postgresDiscoverRepository{
+		pool:       pool,
+		now:        time.Now,
+		workSem:    make(chan struct{}, maxConcurrent),
+		countCache: make(map[string]int64),
+	}
+}
+
+func (p *postgresDiscoverRepository) currentTime() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+func (p *postgresDiscoverRepository) detectRevisionTable(ctx context.Context) bool {
+	p.revMu.Lock()
+	if p.revChecked {
+		has := p.hasRevTable
+		p.revMu.Unlock()
+		return has
+	}
+	p.revMu.Unlock()
+
+	if p.pool == nil || ctx.Err() != nil {
+		return false
+	}
+	var has bool
+	if err := p.pool.QueryRow(ctx, `SELECT to_regclass('public.discover_catalog_revision') IS NOT NULL`).Scan(&has); err != nil {
+		return false
+	}
+	p.revMu.Lock()
+	p.hasRevTable = has
+	p.revChecked = true
+	p.revMu.Unlock()
+	return has
+}
+
+func discoverCountCacheKey(from, where string, args []any) string {
+	var b strings.Builder
+	b.Grow(len(from) + len(where) + 32)
+	b.WriteString(from)
+	b.WriteByte('|')
+	b.WriteString(where)
+	for _, arg := range args {
+		b.WriteByte('|')
+		switch v := arg.(type) {
+		case string:
+			b.WriteByte('s')
+			b.WriteString(strconv.Itoa(len(v)))
+			b.WriteByte(':')
+			b.WriteString(v)
+		case int:
+			b.WriteByte('i')
+			b.WriteString(strconv.Itoa(v))
+		case float64:
+			b.WriteByte('f')
+			b.WriteString(strconv.FormatFloat(v, 'g', -1, 64))
+		case []string:
+			b.WriteByte('[')
+			for i, item := range v {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(strconv.Itoa(len(item)))
+				b.WriteByte(':')
+				b.WriteString(item)
+			}
+			b.WriteByte(']')
+		default:
+			b.WriteString(fmt.Sprintf("%T:%v", arg, arg))
+		}
+	}
+	return b.String()
+}
+
+func (p *postgresDiscoverRepository) resolveTotal(ctx context.Context, from, where string, args []any) (int64, error) {
+	if !p.detectRevisionTable(ctx) {
+		var total int64
+		if err := p.pool.QueryRow(ctx, "SELECT count(*) FROM "+from+" WHERE "+where, args...).Scan(&total); err != nil {
+			return 0, err
+		}
+		return total, nil
+	}
+	var rev int64
+	err := p.pool.QueryRow(ctx, `SELECT rev FROM public.discover_catalog_revision WHERE id = 1`).Scan(&rev)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			var total int64
+			if qerr := p.pool.QueryRow(ctx, "SELECT count(*) FROM "+from+" WHERE "+where, args...).Scan(&total); qerr != nil {
+				return 0, qerr
+			}
+			return total, nil
+		}
+		return 0, err
+	}
+	key := discoverCountCacheKey(from, where, args)
+	p.countMu.Lock()
+	if p.cachedRev == rev {
+		if total, ok := p.countCache[key]; ok {
+			p.countMu.Unlock()
+			return total, nil
+		}
+	}
+	p.countMu.Unlock()
+
+	var snapRev, total int64
+	if err := p.pool.QueryRow(ctx, "SELECT COALESCE((SELECT rev FROM public.discover_catalog_revision WHERE id = 1), 0), count(*) FROM "+from+" WHERE "+where, args...).Scan(&snapRev, &total); err != nil {
+		return 0, err
+	}
+	if snapRev > 0 {
+		p.countMu.Lock()
+		if p.cachedRev != snapRev {
+			p.countCache = make(map[string]int64)
+			p.cachedRev = snapRev
+		} else if len(p.countCache) >= maxDiscoverCountCacheEntries {
+			p.countCache = make(map[string]int64)
+		}
+		p.countCache[key] = total
+		p.countMu.Unlock()
+	}
+	return total, nil
+}
+
+const discoverPopularityFreshnessWindow = 48 * time.Hour
 
 func (p *postgresDiscoverRepository) Discover(ctx context.Context, query DiscoverQuery) (DiscoverResult, error) {
 	where, args, err := buildDiscoverSQLWhere(query)
 	if err != nil {
 		return DiscoverResult{}, err
 	}
-	var total int64
+	release, err := acquireDBSlot(ctx, p.workSem)
+	if err != nil {
+		return DiscoverResult{}, err
+	}
+	defer release()
 	from := "public.media_search_catalog m"
 	if query.OriginCountry != "" || query.ProductionCountry != "" || query.KeywordName != "" {
 		from += " JOIN catalog.titles t ON t.kind=m.media_type AND t.tmdb_id=m.tmdb_id"
 	}
-	if err := p.pool.QueryRow(ctx, "SELECT count(*) FROM "+from+" WHERE "+where, args...).Scan(&total); err != nil {
+	total, err := p.resolveTotal(ctx, from, where, args)
+	if err != nil {
 		return DiscoverResult{}, err
 	}
-	orderBy := discoverSQLSort(query.Sort)
-	pageArgs := append(append([]any(nil), args...), query.PageSize, (query.Page-1)*query.PageSize)
-	limitPos, offsetPos := len(args)+1, len(args)+2
-	sql := fmt.Sprintf(`SELECT m.media_uid, m.media_type, m.tmdb_id, COALESCE(m.imdb_id,''), m.title, COALESCE(m.release_year,0), COALESCE(m.poster_path,''), COALESCE(m.genres,'{}'), COALESCE(m.original_language,''), COALESCE(m.imdb_rating,0), COALESCE(m.rt_score,0), COALESCE(m.meta_score,0), COALESCE(m.tmdb_rating,0), COALESCE(m.consensus_quality_score,0), m.search_rank_score
-		FROM %s WHERE %s ORDER BY %s, m.media_uid LIMIT $%d OFFSET $%d`, from, where, orderBy, limitPos, offsetPos)
+	const selectCols = `m.media_uid, m.media_type, m.tmdb_id, COALESCE(m.imdb_id,'') AS imdb_id, m.title, COALESCE(m.release_year,0) AS release_year, COALESCE(m.poster_path,'') AS poster_path, COALESCE(m.genres,'{}') AS genres, COALESCE(m.original_language,'') AS original_language, COALESCE(m.imdb_rating,0) AS imdb_rating, COALESCE(m.rt_score,0) AS rt_score, COALESCE(m.meta_score,0) AS meta_score, COALESCE(m.tmdb_rating,0) AS tmdb_rating, COALESCE(m.tmdb_votes,0) AS tmdb_votes, COALESCE(m.tmdb_popularity,0) AS tmdb_popularity, m.tmdb_popularity_observed_at, COALESCE(m.consensus_quality_score,0) AS consensus_quality_score, m.search_rank_score`
+	var sql string
+	var pageArgs []any
+	offset := (query.Page - 1) * query.PageSize
+	if query.Sort == "popular" {
+		cutoff := p.currentTime().UTC().Add(-discoverPopularityFreshnessWindow)
+		need := int64(query.Page) * int64(query.PageSize)
+		pageArgs = append(append([]any(nil), args...), cutoff, need, query.PageSize, offset)
+		cutoffPos, needPos, limitPos, offsetPos := len(args)+1, len(args)+2, len(args)+3, len(args)+4
+		sql = fmt.Sprintf(`SELECT media_uid, media_type, tmdb_id, imdb_id, title, release_year, poster_path, genres, original_language, imdb_rating, rt_score, meta_score, tmdb_rating, tmdb_votes, tmdb_popularity, tmdb_popularity_observed_at, consensus_quality_score, search_rank_score
+		FROM (
+			(SELECT 0 AS pop_bucket, m.tmdb_popularity AS raw_popularity, %s
+			 FROM %s WHERE %s
+			   AND m.tmdb_popularity IS NOT NULL AND m.tmdb_popularity_observed_at >= $%d
+			 ORDER BY m.tmdb_popularity DESC, m.media_uid ASC LIMIT $%d)
+			UNION ALL
+			(SELECT 1 AS pop_bucket, m.tmdb_popularity AS raw_popularity, %s
+			 FROM %s WHERE %s
+			   AND m.tmdb_popularity IS NOT NULL AND (m.tmdb_popularity > 0::real OR m.tmdb_popularity_observed_at IS NOT NULL)
+			   AND (m.tmdb_popularity_observed_at IS NULL OR m.tmdb_popularity_observed_at < $%d)
+			 ORDER BY m.tmdb_popularity DESC, m.media_uid ASC LIMIT $%d)
+			UNION ALL
+			(SELECT 2 AS pop_bucket, NULL::real AS raw_popularity, %s
+			 FROM %s WHERE %s
+			   AND (m.tmdb_popularity IS NULL OR (m.tmdb_popularity <= 0::real AND m.tmdb_popularity_observed_at IS NULL))
+			 ORDER BY m.media_uid ASC LIMIT $%d)
+		) ranked
+		ORDER BY pop_bucket ASC, raw_popularity DESC NULLS LAST, media_uid ASC
+		LIMIT $%d OFFSET $%d`,
+			selectCols, from, where, cutoffPos, needPos,
+			selectCols, from, where, cutoffPos, needPos,
+			selectCols, from, where, needPos,
+			limitPos, offsetPos)
+	} else {
+		orderBy := discoverSQLSort(query.Sort)
+		pageArgs = append(append([]any(nil), args...), query.PageSize, offset)
+		limitPos, offsetPos := len(args)+1, len(args)+2
+		sql = fmt.Sprintf(`SELECT %s
+		FROM %s WHERE %s ORDER BY %s, m.media_uid ASC LIMIT $%d OFFSET $%d`, selectCols, from, where, orderBy, limitPos, offsetPos)
+	}
 	rows, err := p.pool.Query(ctx, sql, pageArgs...)
 	if err != nil {
 		return DiscoverResult{}, err
@@ -534,7 +724,7 @@ func (p *postgresDiscoverRepository) Discover(ctx context.Context, query Discove
 	items := make([]SearchHit, 0, query.PageSize)
 	for rows.Next() {
 		var hit SearchHit
-		if err := rows.Scan(&hit.ID, &hit.MediaType, &hit.TMDBID, &hit.IMDbID, &hit.Title, &hit.ReleaseYear, &hit.PosterPath, &hit.Genres, &hit.OriginalLanguage, &hit.IMDBRating, &hit.RTScore, &hit.MetaScore, &hit.TMDBRating, &hit.ConsensusQualityScore, &hit.Score); err != nil {
+		if err := rows.Scan(&hit.ID, &hit.MediaType, &hit.TMDBID, &hit.IMDbID, &hit.Title, &hit.ReleaseYear, &hit.PosterPath, &hit.Genres, &hit.OriginalLanguage, &hit.IMDBRating, &hit.RTScore, &hit.MetaScore, &hit.TMDBRating, &hit.TMDBVotes, &hit.TMDBPopularity, &hit.TMDBPopularityObservedAt, &hit.ConsensusQualityScore, &hit.Score); err != nil {
 			return DiscoverResult{}, err
 		}
 		hit.Kind, hit.Tier = "media", "cold"
@@ -648,12 +838,12 @@ func buildDiscoverSQLWhere(query DiscoverQuery) (string, []any, error) {
 func discoverSQLSort(sortBy string) string {
 	switch sortBy {
 	case "top_rated":
-		return "m.consensus_quality_score DESC NULLS LAST, m.search_rank_score DESC"
+		return "NULLIF(GREATEST(m.tmdb_rating, 0::real), 0::real) DESC NULLS LAST, m.tmdb_votes DESC"
 	case "newest":
 		return "m.release_year DESC NULLS LAST, m.search_rank_score DESC"
 	case "imdb":
 		return "m.imdb_rating DESC NULLS LAST, m.search_rank_score DESC"
 	default:
-		return "m.search_rank_score DESC"
+		return "CASE WHEN m.tmdb_popularity IS NULL OR (m.tmdb_popularity <= 0::real AND m.tmdb_popularity_observed_at IS NULL) THEN 2 WHEN m.tmdb_popularity_observed_at IS NOT NULL AND m.tmdb_popularity_observed_at >= now() - interval '48 hours' THEN 0 ELSE 1 END ASC, (CASE WHEN m.tmdb_popularity IS NULL OR (m.tmdb_popularity <= 0::real AND m.tmdb_popularity_observed_at IS NULL) THEN NULL ELSE m.tmdb_popularity END) DESC NULLS LAST"
 	}
 }

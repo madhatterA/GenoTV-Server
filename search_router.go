@@ -6,11 +6,14 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 
-	"golang.org/x/sync/errgroup"
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -35,24 +38,37 @@ const (
 )
 
 type SearchHit struct {
-	ID                    string   `json:"id"`
-	Kind                  string   `json:"kind,omitempty"`
-	TMDBID                int64    `json:"tmdb_id,omitempty"`
-	IMDbID                string   `json:"imdb_id,omitempty"`
-	MediaType             string   `json:"media_type,omitempty"`
-	Title                 string   `json:"title"`
-	ReleaseYear           int      `json:"release_year,omitempty"`
-	PosterPath            string   `json:"poster_path,omitempty"`
-	Genres                []string `json:"genres,omitempty"`
-	OriginalLanguage      string   `json:"original_language,omitempty"`
-	IMDBRating            float64  `json:"imdb_rating,omitempty"`
-	RTScore               int      `json:"rt_score,omitempty"`
-	MetaScore             int      `json:"meta_score,omitempty"`
-	TMDBRating            float64  `json:"tmdb_rating,omitempty"`
-	ConsensusQualityScore float64  `json:"consensus_quality_score,omitempty"`
-	Score                 float64  `json:"_rankingScore,omitempty"`
-	Tier                  string   `json:"tier,omitempty"`
-	ClickToken            string   `json:"click_token,omitempty"`
+	ID                       string     `json:"id"`
+	Kind                     string     `json:"kind,omitempty"`
+	TMDBID                   int64      `json:"tmdb_id,omitempty"`
+	IMDbID                   string     `json:"imdb_id,omitempty"`
+	MediaType                string     `json:"media_type,omitempty"`
+	Title                    string     `json:"title"`
+	ReleaseYear              int        `json:"release_year,omitempty"`
+	PosterPath               string     `json:"poster_path,omitempty"`
+	Genres                   []string   `json:"genres,omitempty"`
+	OriginalLanguage         string     `json:"original_language,omitempty"`
+	IMDBRating               float64    `json:"imdb_rating,omitempty"`
+	RTScore                  int        `json:"rt_score,omitempty"`
+	MetaScore                int        `json:"meta_score,omitempty"`
+	TMDBRating               float64    `json:"tmdb_rating,omitempty"`
+	TMDBVotes                int        `json:"tmdb_votes,omitempty"`
+	TMDBPopularity           float64    `json:"tmdb_popularity,omitempty"`
+	TMDBPopularityObservedAt *time.Time `json:"tmdb_popularity_observed_at,omitempty"`
+	ConsensusQualityScore    float64    `json:"consensus_quality_score,omitempty"`
+	Score                    float64    `json:"_rankingScore,omitempty"`
+	Tier                     string     `json:"tier,omitempty"`
+	ClickToken               string     `json:"click_token,omitempty"`
+	OriginalTitle            string     `json:"-"`
+	AltTitles                []string   `json:"-"`
+	RankScore                float64    `json:"-"`
+	MatchedWords             int        `json:"-"`
+	MaxQueryWords            int        `json:"-"`
+	TypoCount                int        `json:"-"`
+	HasMatchInfo             bool       `json:"-"`
+	MatchedInTitle           bool       `json:"-"`
+	MatchedInAlias           bool       `json:"-"`
+	AttributeRank            float64    `json:"-"`
 }
 
 type SearchResponse struct {
@@ -63,13 +79,14 @@ type SearchResponse struct {
 }
 
 type MeiliQuery struct {
-	Target         string
-	Query          string
-	Type           SearchType
-	Year           int
-	Limit          int
-	ShowScore      bool
-	ScoreThreshold float64
+	Target           string
+	Query            string
+	Type             SearchType
+	Year             int
+	Limit            int
+	ShowScore        bool
+	ShowScoreDetails bool
+	ScoreThreshold   float64
 }
 
 type MeiliResult struct {
@@ -121,6 +138,7 @@ type searchHandler struct {
 	gate      ColdSearchGate
 	lifecycle *searchLifecycle
 	log       *slog.Logger
+	onOutcome func(tier string, zeroResults bool)
 }
 
 type searchOptions struct {
@@ -156,10 +174,14 @@ func (h *searchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		tierUsed = "id_shortcut"
 	}
 	writeSuccess := func() {
+		if tierUsed != "id_shortcut" && coldSucceeded {
+			tierUsed = "cold"
+		}
+		if h.onOutcome != nil {
+			zeroResults := options.mode == SearchModeFull && len(response.Media) == 0 && len(response.People) == 0
+			h.onOutcome(tierUsed, zeroResults)
+		}
 		if h.lifecycle != nil && queryID != "" {
-			if tierUsed != "id_shortcut" && coldSucceeded {
-				tierUsed = "cold"
-			}
 			for i := range response.Media {
 				token, tokenErr := h.lifecycle.signer.issue(queryID, response.Media[i].ID, response.Media[i].Tier, time.Now())
 				if tokenErr == nil {
@@ -178,6 +200,11 @@ func (h *searchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeSearchJSON(w, http.StatusOK, response)
 	}
 	if query.ID.Kind != SearchIDNone {
+		if r.Context().Err() != nil {
+			h.logFailure(queryID, "not_attempted", 0, "canceled", 0)
+			searchError(w, http.StatusServiceUnavailable, "search backend unavailable")
+			return
+		}
 		if !h.canSearchCold(r) {
 			writeSuccess()
 			return
@@ -209,6 +236,11 @@ func (h *searchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	hotLatency := time.Since(hotStarted)
 	hotOutcome := searchOutcome(meiliErr)
 	if meiliErr != nil {
+		if r.Context().Err() != nil {
+			h.logFailure(queryID, hotOutcome, hotLatency, "canceled", 0)
+			searchError(w, http.StatusServiceUnavailable, "search backend unavailable")
+			return
+		}
 		if !h.canSearchCold(r) {
 			coldOutcome := "rate_limited"
 			if h.cold == nil || h.gate == nil {
@@ -220,17 +252,21 @@ func (h *searchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		response.ColdSearched = true
 		coldStarted := time.Now()
-		coldErr := h.fillCold(r.Context(), query, options, &response)
+		coldErr, coldComplete := h.fillCold(r.Context(), query, options, &response)
 		coldLatency := time.Since(coldStarted)
-		if coldErr != nil {
+		if coldErr != nil && len(response.Media)+len(response.People) == 0 {
 			h.logFailure(queryID, hotOutcome, hotLatency, searchOutcome(coldErr), coldLatency)
 			searchError(w, http.StatusServiceUnavailable, "search backend unavailable")
 			return
 		}
-		writeSearchJSON(w, http.StatusOK, response)
+		if coldErr != nil {
+			h.logFailure(queryID, hotOutcome, hotLatency, searchOutcome(coldErr), coldLatency)
+		}
+		coldSucceeded = coldComplete
+		writeSuccess()
 		return
 	}
-	response.Media = markTier(filterMedia(meiliResult.Media, options.typeFilter), "hot", "media")
+	response.Media = rankMediaHits(query, markTier(filterMedia(meiliResult.Media, options.typeFilter), "hot", "media"), false)
 	response.People = markTier(meiliResult.People, "hot", "person")
 	hotCount = len(response.Media) + len(response.People)
 	for _, hits := range [][]SearchHit{response.Media, response.People} {
@@ -246,13 +282,18 @@ func (h *searchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeSuccess()
 		return
 	}
-	if !shouldSearchCold(options, response) || !h.canSearchCold(r) {
+	if r.Context().Err() != nil {
+		h.logFailure(queryID, "ok", hotLatency, "canceled", 0)
+		searchError(w, http.StatusServiceUnavailable, "search backend unavailable")
+		return
+	}
+	if !shouldSearchCold(query, options, response) || !h.canSearchCold(r) {
 		writeSuccess()
 		return
 	}
 	response.ColdSearched = true
 	coldStarted := time.Now()
-	coldErr := h.fillCold(r.Context(), query, options, &response)
+	coldErr, coldComplete := h.fillCold(r.Context(), query, options, &response)
 	coldLatency := time.Since(coldStarted)
 	if coldErr != nil {
 		h.logFailure(queryID, "ok", hotLatency, searchOutcome(coldErr), coldLatency)
@@ -263,7 +304,7 @@ func (h *searchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		searchError(w, http.StatusServiceUnavailable, "search backend unavailable")
 		return
 	}
-	coldSucceeded = true
+	coldSucceeded = coldComplete
 	writeSuccess()
 }
 
@@ -347,7 +388,8 @@ func makeMeiliQueries(query string, year int, options searchOptions) []MeiliQuer
 		if mediaType == SearchTypeAll {
 			mediaType = ""
 		}
-		queries = append(queries, MeiliQuery{Target: "media", Query: query, Type: mediaType, Year: year, Limit: options.limit, ShowScore: true, ScoreThreshold: .65})
+		showDetails := options.mode == SearchModeFull && len(distinctiveSearchTokens(query)) >= 2
+		queries = append(queries, MeiliQuery{Target: "media", Query: query, Type: mediaType, Year: year, Limit: options.limit, ShowScore: true, ShowScoreDetails: showDetails, ScoreThreshold: .65})
 	}
 	if options.typeFilter == SearchTypeAll || options.typeFilter == SearchTypePerson {
 		queries = append(queries, MeiliQuery{Target: "people", Query: query, Type: SearchTypePerson, Limit: 5, ShowScore: true, ScoreThreshold: .70})
@@ -355,81 +397,199 @@ func makeMeiliQueries(query string, year int, options searchOptions) []MeiliQuer
 	return queries
 }
 
-func shouldSearchCold(options searchOptions, response SearchResponse) bool {
-	return shouldSearchColdMedia(options, response) || shouldSearchColdPeople(options, response)
+func shouldSearchCold(parsed ParsedSearchQuery, options searchOptions, response SearchResponse) bool {
+	needMedia := shouldSearchColdMedia(parsed, options, response)
+	return needMedia || shouldSearchColdPeople(options, response, needMedia)
 }
 
-func shouldSearchColdMedia(options searchOptions, response SearchResponse) bool {
+func shouldSearchColdMedia(parsed ParsedSearchQuery, options searchOptions, response SearchResponse) bool {
 	if options.includeCold {
 		return options.typeFilter != SearchTypePerson
 	}
 	if options.typeFilter == SearchTypePerson {
 		return false
 	}
-	top := 0.0
-	if len(response.Media) > 0 {
-		top = response.Media[0].Score
+	if len(response.Media) == 0 {
+		return true
 	}
-	return len(response.Media) == 0 || top < .78
+	top := response.Media[0]
+	if top.Score < .78 {
+		return true
+	}
+	if parsed.Year > 0 && !anyMediaMatchesYear(parsed.Year, response.Media) {
+		return true
+	}
+	tokens := distinctiveSearchTokens(parsed.Query)
+	if len(tokens) >= 2 && hasWeakMultiTokenHotEvidence(tokens, response.Media) {
+		return true
+	}
+	return false
 }
 
-func shouldSearchColdPeople(options searchOptions, response SearchResponse) bool {
-	return (options.includeCold || len(response.People) < 2) &&
-		(options.typeFilter == SearchTypeAll || options.typeFilter == SearchTypePerson)
+func anyMediaMatchesYear(year int, hits []SearchHit) bool {
+	yearStr := strconv.Itoa(year)
+	for _, hit := range hits {
+		if hit.ReleaseYear == year {
+			return true
+		}
+		if strings.Contains(hit.Title, yearStr) || strings.Contains(hit.OriginalTitle, yearStr) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasWeakMultiTokenHotEvidence(tokens []string, hits []SearchHit) bool {
+	anyScoreMeta := false
+	anyStrongHit := false
+	minTitleTokens := len(tokens)
+	if len(tokens) >= 3 && hasShortNumeralToken(tokens) {
+		minTitleTokens = len(tokens) - 1
+	}
+	for _, hit := range hits {
+		if hit.MaxQueryWords > 0 {
+			anyScoreMeta = true
+		}
+		allWords := hit.MaxQueryWords == 0 ||
+			hit.MatchedWords >= hit.MaxQueryWords ||
+			(hit.MaxQueryWords >= 3 && hit.MatchedWords == hit.MaxQueryWords-1 && hasShortNumeralToken(tokens))
+		if !allWords {
+			continue
+		}
+		if !hit.HasMatchInfo {
+			anyStrongHit = true
+			break
+		}
+		if hit.MatchedInTitle || hit.AttributeRank >= 0.45 {
+			titleTokens := countMatchedTokens(tokens, []string{
+				normalizeSearchPhrase(hit.Title),
+				normalizeSearchPhrase(hit.OriginalTitle),
+			})
+			if titleTokens >= minTitleTokens {
+				anyStrongHit = true
+				break
+			}
+		} else if hit.RankScore >= 25 {
+			anyStrongHit = true
+			break
+		}
+	}
+	if anyScoreMeta && !anyStrongHit {
+		return true
+	}
+	if !anyScoreMeta && len(hits) > 0 && hits[0].HasMatchInfo && !hits[0].MatchedInTitle && (len(hits) < 3 || hits[0].RankScore < 25) {
+		return true
+	}
+	return false
+}
+
+func hasShortNumeralToken(tokens []string) bool {
+	for _, tok := range tokens {
+		if len(tok) == 1 && tok[0] >= '0' && tok[0] <= '9' {
+			return true
+		}
+		if tok == "ii" || tok == "iii" || tok == "iv" {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldSearchColdPeople(options searchOptions, response SearchResponse, needColdMedia bool) bool {
+	if options.typeFilter == SearchTypePerson {
+		return options.includeCold || len(response.People) < 2
+	}
+	if options.typeFilter != SearchTypeAll {
+		return false
+	}
+	if options.includeCold {
+		return true
+	}
+	// Reuse adequate Hot media results for type=all queries instead of forcing a Cold people scan.
+	return len(response.People) < 2 && (needColdMedia || len(response.Media) == 0)
 }
 
 func (h *searchHandler) canSearchCold(r *http.Request) bool {
 	return h.cold != nil && h.gate != nil && h.gate.AllowCold(clientIP(r))
 }
 
-func (h *searchHandler) fillCold(parent context.Context, parsed ParsedSearchQuery, options searchOptions, response *SearchResponse) error {
+func (h *searchHandler) fillCold(parent context.Context, parsed ParsedSearchQuery, options searchOptions, response *SearchResponse) (error, bool) {
 	if h.cold == nil {
-		return errors.New("cold search unavailable")
+		return errors.New("cold search unavailable"), false
+	}
+	if err := parent.Err(); err != nil {
+		return err, false
 	}
 	ctx, cancel := context.WithTimeout(parent, searchColdTextTimeout)
 	defer cancel()
-	lookups, lookupCtx := errgroup.WithContext(ctx)
-	needMedia := shouldSearchColdMedia(options, *response)
-	needPeople := shouldSearchColdPeople(options, *response)
+	needMedia := shouldSearchColdMedia(parsed, options, *response)
+	needPeople := shouldSearchColdPeople(options, *response, needMedia)
 	var coldMedia, coldPeople []SearchHit
+	var mediaErr, peopleErr error
+	var wg sync.WaitGroup
 	if needMedia {
-		lookups.Go(func() error {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
 			spec := SearchSpec{Query: parsed.Query, Year: parsed.Year, Type: options.typeFilter, Limit: options.limit}
-			hits, err := h.cold.SearchMedia(lookupCtx, spec)
+			hits, err := h.cold.SearchMedia(ctx, spec)
 			if err != nil {
-				return err
+				mediaErr = err
+				return
 			}
-			if parsed.Year != 0 && len(hits) == 0 {
-				spec.Query, spec.Year = parsed.Raw, 0
-				hits, err = h.cold.SearchMedia(lookupCtx, spec)
+			if parsed.Year != 0 && len(hits) == 0 && ctx.Err() == nil {
+				spec.Year = 0
+				hits, err = h.cold.SearchMedia(ctx, spec)
+				if err != nil {
+					mediaErr = err
+					return
+				}
+				if len(hits) == 0 && parsed.Raw != parsed.Query && ctx.Err() == nil {
+					spec.Query = parsed.Raw
+					hits, err = h.cold.SearchMedia(ctx, spec)
+				}
 			}
 			coldMedia = hits
-			return err
-		})
+			mediaErr = err
+		}()
 	}
 	if needPeople {
-		lookups.Go(func() error {
-			var err error
-			coldPeople, err = h.cold.SearchPeople(lookupCtx, SearchSpec{Query: parsed.Query, Limit: 5, Type: SearchTypePerson})
-			return err
-		})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			coldPeople, peopleErr = h.cold.SearchPeople(ctx, SearchSpec{Query: parsed.Query, Limit: 5, Type: SearchTypePerson})
+		}()
 	}
-	if err := lookups.Wait(); err != nil {
-		return err
+	wg.Wait()
+	if err := parent.Err(); err != nil {
+		return err, false
 	}
-	if needMedia {
+	if needMedia && mediaErr == nil {
 		coldHits := markTier(filterMedia(coldMedia, options.typeFilter), "cold", "media")
 		if options.includeCold {
-			response.Media = mergeHotFirst(response.Media, coldHits)
+			response.Media = mergeMediaHits(response.Media, coldHits)
 		} else {
-			response.Media = mergeHotFirst(coldHits, response.Media)
+			response.Media = mergeMediaHits(coldHits, response.Media)
 		}
+		response.Media = rankMediaHits(parsed, response.Media, true)
 	}
-	if needPeople {
+	if needPeople && peopleErr == nil {
 		response.People = mergeHotFirst(response.People, markTier(coldPeople, "cold", "person"))
 	}
-	response.CanDeepSearch = false
-	return nil
+	complete := (!needMedia || mediaErr == nil) && (!needPeople || peopleErr == nil)
+	if complete {
+		response.CanDeepSearch = false
+		return nil, true
+	}
+	firstErr := mediaErr
+	if firstErr == nil {
+		firstErr = peopleErr
+	}
+	// Preserve any useful partial Cold branch results when the client is still connected.
+	if (needMedia && mediaErr == nil && len(coldMedia) > 0) || (needPeople && peopleErr == nil && len(coldPeople) > 0) {
+		return nil, false
+	}
+	return firstErr, false
 }
 
 func filterMedia(hits []SearchHit, typeFilter SearchType) []SearchHit {
@@ -437,15 +597,30 @@ func filterMedia(hits []SearchHit, typeFilter SearchType) []SearchHit {
 		return []SearchHit{}
 	}
 	filtered := make([]SearchHit, 0, len(hits))
+	seen := make(map[string]struct{}, len(hits))
 	for _, hit := range hits {
 		if typeFilter == SearchTypeMovie || typeFilter == SearchTypeTV {
 			if !strings.EqualFold(hit.MediaType, string(typeFilter)) {
 				continue
 			}
 		}
+		key := mediaOwnerKey(hit)
+		if key != "" {
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+		}
 		filtered = append(filtered, hit)
 	}
 	return filtered
+}
+
+func mediaOwnerKey(hit SearchHit) string {
+	if hit.TMDBID > 0 && hit.MediaType != "" {
+		return strings.ToLower(hit.MediaType) + ":" + strconv.FormatInt(hit.TMDBID, 10)
+	}
+	return hit.ID
 }
 
 func markTier(hits []SearchHit, tier, kind string) []SearchHit {
@@ -458,6 +633,48 @@ func markTier(hits []SearchHit, tier, kind string) []SearchHit {
 		marked[i] = hit
 	}
 	return marked
+}
+
+func mergeMediaHits(primary, secondary []SearchHit) []SearchHit {
+	merged := make([]SearchHit, 0, len(primary)+len(secondary))
+	indexByKey := make(map[string]int, len(primary)+len(secondary))
+	appendOrMerge := func(hit SearchHit) {
+		key := mediaOwnerKey(hit)
+		if key != "" {
+			if idx, exists := indexByKey[key]; exists {
+				existing := &merged[idx]
+				if existing.OriginalTitle == "" && hit.OriginalTitle != "" {
+					existing.OriginalTitle = hit.OriginalTitle
+				}
+				if len(existing.AltTitles) == 0 && len(hit.AltTitles) > 0 {
+					existing.AltTitles = hit.AltTitles
+				}
+				if existing.RankScore == 0 && hit.RankScore > 0 {
+					existing.RankScore = hit.RankScore
+				}
+				if existing.MaxQueryWords == 0 && hit.MaxQueryWords > 0 {
+					existing.MatchedWords = hit.MatchedWords
+					existing.MaxQueryWords = hit.MaxQueryWords
+					existing.TypoCount = hit.TypoCount
+				}
+				if !existing.HasMatchInfo && hit.HasMatchInfo {
+					existing.HasMatchInfo = true
+					existing.MatchedInTitle = hit.MatchedInTitle
+					existing.MatchedInAlias = hit.MatchedInAlias
+				}
+				return
+			}
+			indexByKey[key] = len(merged)
+		}
+		merged = append(merged, hit)
+	}
+	for _, hit := range primary {
+		appendOrMerge(hit)
+	}
+	for _, hit := range secondary {
+		appendOrMerge(hit)
+	}
+	return merged
 }
 
 func mergeHotFirst(hot, cold []SearchHit) []SearchHit {
@@ -479,6 +696,219 @@ func mergeHotFirst(hot, cold []SearchHit) []SearchHit {
 		merged = append(merged, hit)
 	}
 	return merged
+}
+
+type rankedMediaCandidate struct {
+	hit             SearchHit
+	origIdx         int
+	exactTitle      bool
+	exactAlias      bool
+	yearBucket      int
+	titlePhrase     bool
+	aliasPhrase     bool
+	tokenMatchCount int
+	fullMeiliWords  bool
+	titleMatched    bool
+	effectiveRank   float64
+}
+
+func rankMediaHits(parsed ParsedSearchQuery, hits []SearchHit, coldMediaRan bool) []SearchHit {
+	if len(hits) <= 1 {
+		return hits
+	}
+	normQ := normalizeSearchPhrase(parsed.Query)
+	if normQ == "" {
+		return hits
+	}
+	qTokens := distinctiveSearchTokens(parsed.Query)
+	allTokens := strings.Fields(normQ)
+	yearStr := ""
+	if parsed.Year > 0 {
+		yearStr = strconv.Itoa(parsed.Year)
+	}
+	scored := make([]rankedMediaCandidate, len(hits))
+	for i, hit := range hits {
+		cand := rankedMediaCandidate{
+			hit:          hit,
+			origIdx:      i,
+			titleMatched: !hit.HasMatchInfo || hit.MatchedInTitle,
+			fullMeiliWords: hit.MaxQueryWords > 0 &&
+				hit.MatchedWords >= hit.MaxQueryWords &&
+				hit.TypoCount == 0,
+			effectiveRank: hit.RankScore,
+		}
+		if cand.effectiveRank == 0 {
+			cand.effectiveRank = hit.Score
+		}
+		normTitle := normalizeSearchPhrase(hit.Title)
+		normOrig := normalizeSearchPhrase(hit.OriginalTitle)
+		if normTitle == normQ || (normOrig != "" && normOrig == normQ) {
+			cand.exactTitle = true
+		}
+		var normCandidates []string
+		if normTitle != "" {
+			normCandidates = append(normCandidates, normTitle)
+		}
+		if normOrig != "" && normOrig != normTitle {
+			normCandidates = append(normCandidates, normOrig)
+		}
+		for _, alias := range hit.AltTitles {
+			na := normalizeSearchPhrase(alias)
+			if na == "" {
+				continue
+			}
+			if na == normQ {
+				cand.exactAlias = true
+			}
+			normCandidates = append(normCandidates, na)
+		}
+		if yearStr != "" {
+			if hit.ReleaseYear == parsed.Year {
+				cand.yearBucket = 2
+			} else if strings.Contains(normTitle, yearStr) || strings.Contains(normOrig, yearStr) {
+				cand.yearBucket = 1
+			}
+		}
+		if cand.titleMatched {
+			paddedQ := " " + normQ + " "
+			if (normTitle != "" && strings.Contains(" "+normTitle+" ", paddedQ)) ||
+				(normOrig != "" && strings.Contains(" "+normOrig+" ", paddedQ)) {
+				cand.titlePhrase = true
+			}
+			for _, nc := range normCandidates {
+				if strings.Contains(" "+nc+" ", paddedQ) {
+					cand.aliasPhrase = true
+					break
+				}
+			}
+			cand.tokenMatchCount = countMatchedTokens(qTokens, normCandidates)
+			if cand.tokenMatchCount == 0 && len(allTokens) != len(qTokens) {
+				cand.tokenMatchCount = countMatchedTokens(allTokens, normCandidates)
+			}
+		}
+		scored[i] = cand
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		a, b := scored[i], scored[j]
+		if parsed.Year > 0 && a.yearBucket != b.yearBucket {
+			aRelevant := a.exactTitle || a.exactAlias || a.titlePhrase || a.aliasPhrase || a.tokenMatchCount > 0 || a.fullMeiliWords
+			bRelevant := b.exactTitle || b.exactAlias || b.titlePhrase || b.aliasPhrase || b.tokenMatchCount > 0 || b.fullMeiliWords
+			if aRelevant && bRelevant {
+				return a.yearBucket > b.yearBucket
+			}
+		}
+		if a.exactTitle != b.exactTitle {
+			return a.exactTitle
+		}
+		if a.exactAlias != b.exactAlias {
+			return a.exactAlias
+		}
+		if parsed.Year > 0 && a.yearBucket != b.yearBucket {
+			return a.yearBucket > b.yearBucket
+		}
+		if a.titlePhrase != b.titlePhrase {
+			return a.titlePhrase
+		}
+		if a.aliasPhrase != b.aliasPhrase {
+			return a.aliasPhrase
+		}
+		aAllTokens := len(qTokens) > 0 && a.tokenMatchCount >= len(qTokens)
+		bAllTokens := len(qTokens) > 0 && b.tokenMatchCount >= len(qTokens)
+		if aAllTokens != bAllTokens {
+			return aAllTokens
+		}
+		if a.fullMeiliWords != b.fullMeiliWords {
+			return a.fullMeiliWords
+		}
+		if a.tokenMatchCount != b.tokenMatchCount {
+			return a.tokenMatchCount > b.tokenMatchCount
+		}
+		if a.titleMatched != b.titleMatched {
+			return a.titleMatched
+		}
+		if coldMediaRan {
+			if a.effectiveRank != b.effectiveRank {
+				return a.effectiveRank > b.effectiveRank
+			}
+			if a.hit.ReleaseYear != b.hit.ReleaseYear {
+				return a.hit.ReleaseYear > b.hit.ReleaseYear
+			}
+		}
+		return a.origIdx < b.origIdx
+	})
+	out := make([]SearchHit, len(scored))
+	for i, c := range scored {
+		out[i] = c.hit
+	}
+	return out
+}
+
+func countMatchedTokens(tokens []string, candidates []string) int {
+	if len(tokens) == 0 || len(candidates) == 0 {
+		return 0
+	}
+	best := 0
+	for _, cand := range candidates {
+		candTokens := strings.Fields(cand)
+		candSet := make(map[string]struct{}, len(candTokens))
+		for _, ct := range candTokens {
+			candSet[ct] = struct{}{}
+		}
+		compactCand := strings.ReplaceAll(cand, " ", "")
+		matched := 0
+		for _, tok := range tokens {
+			if _, ok := candSet[tok]; ok {
+				matched++
+			} else if len(tok) >= 4 && strings.Contains(compactCand, tok) {
+				matched++
+			}
+		}
+		if matched > best {
+			best = matched
+		}
+	}
+	return best
+}
+
+var searchStopwords = map[string]struct{}{
+	"the": {}, "of": {}, "and": {}, "a": {}, "an": {}, "in": {}, "on": {}, "at": {}, "to": {}, "for": {},
+}
+
+func distinctiveSearchTokens(query string) []string {
+	all := strings.Fields(normalizeSearchPhrase(query))
+	if len(all) <= 1 {
+		return all
+	}
+	out := make([]string, 0, len(all))
+	for _, tok := range all {
+		if _, stop := searchStopwords[tok]; !stop {
+			out = append(out, tok)
+		}
+	}
+	if len(out) == 0 {
+		return all
+	}
+	return out
+}
+
+func normalizeSearchPhrase(input string) string {
+	decomposed := norm.NFD.String(strings.TrimSpace(input))
+	var b strings.Builder
+	b.Grow(len(decomposed))
+	space := false
+	for _, r := range decomposed {
+		if unicode.Is(unicode.Mn, r) {
+			continue
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(unicode.ToLower(r))
+			space = false
+		} else if !space && b.Len() > 0 {
+			b.WriteByte(' ')
+			space = true
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func searchError(w http.ResponseWriter, status int, message string) {

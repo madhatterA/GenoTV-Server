@@ -17,10 +17,10 @@ import (
 func TestTMDBAuthoritativeMergeAndArtworkScope(t *testing.T) {
 	pool := startTempPG(t)
 	ctx := context.Background()
-	if _, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog; CREATE TABLE catalog.titles(kind text,tmdb_id int,title text,original_title text,overview text,tagline text,genres text[],tmdb_rating real,tmdb_votes int,popularity real,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id)); INSERT INTO catalog.titles(kind,tmdb_id,title,original_title,overview,tagline,genres,tmdb_rating,tmdb_votes,popularity) VALUES('movie',42,'stale title','old','old overview','keep tagline','{Old}',1.0,2,3.0);`); err != nil {
+	if err := migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	if err := migrate(ctx, pool); err != nil {
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog; DROP TABLE IF EXISTS catalog.titles; CREATE TABLE catalog.titles(kind text,tmdb_id int,title text,original_title text,overview text,tagline text,genres text[],tmdb_rating real,tmdb_votes int,popularity real,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id)); INSERT INTO catalog.titles(kind,tmdb_id,title,original_title,overview,tagline,genres,tmdb_rating,tmdb_votes,popularity) VALUES('movie',42,'stale title','old','old overview','keep tagline','{Old}',1.0,2,3.0);`); err != nil {
 		t.Fatal(err)
 	}
 	scope := tmdbAuthorityScope{EntityKind: "movie", TMDBID: 42, SeasonNumber: -1, EpisodeNumber: -1, Endpoint: "movie", Locale: "en-US", ScopeKey: "append=images"}
@@ -178,6 +178,7 @@ func TestTMDBLiveResponseHandoffReplaysWithoutAnotherFetch(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog;
+DROP TABLE IF EXISTS catalog.titles, catalog.ratings, catalog.alt_titles, catalog.episodes, catalog.reviewed_identity_rejections;
 CREATE TABLE catalog.titles(kind text,tmdb_id int,title text,original_title text,overview text,tagline text,genres text[],tmdb_rating real,tmdb_votes int,popularity real,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id));
 INSERT INTO catalog.titles(kind,tmdb_id,title) VALUES('movie',42,'old');`)
 	if err != nil {
@@ -454,7 +455,7 @@ func TestTMDBLiveMissHandsOffFullBodyBeforeStrictFiltering(t *testing.T) {
 	if err := migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog; CREATE TABLE catalog.titles(kind text,tmdb_id int,title text,imdb_id text,imdb_id_source text,imdb_verified boolean DEFAULT false,tvdb_id int,original_title text,overview text,tagline text,homepage text,runtime int,genres text[],keywords text[],tmdb_rating real,tmdb_votes int,popularity real,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id)); CREATE TABLE catalog.imdb_only_titles(imdb_id text,kind text,imdb_type text); CREATE TABLE catalog.reviewed_identity_rejections(kind text,tmdb_id int,rejected_imdb_id text); INSERT INTO catalog.titles(kind,tmdb_id,title,overview,homepage,runtime,genres) VALUES('movie',42,'old','Saved overview','https://saved.example/',99,'{Drama}');`); err != nil {
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog; DROP TABLE IF EXISTS catalog.titles, catalog.ratings, catalog.alt_titles, catalog.episodes, catalog.reviewed_identity_rejections; CREATE TABLE catalog.titles(kind text,tmdb_id int,title text,imdb_id text,imdb_id_source text,imdb_verified boolean DEFAULT false,tvdb_id int,original_title text,overview text,tagline text,homepage text,runtime int,genres text[],keywords text[],tmdb_rating real,tmdb_votes int,popularity real,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id)); CREATE TABLE catalog.imdb_only_titles(imdb_id text,kind text,imdb_type text); CREATE TABLE catalog.reviewed_identity_rejections(kind text,tmdb_id int,rejected_imdb_id text); INSERT INTO catalog.titles(kind,tmdb_id,title,overview,homepage,runtime,genres) VALUES('movie',42,'old','Saved overview','https://saved.example/',99,'{Drama}');`); err != nil {
 		t.Fatal(err)
 	}
 	calls := 0
@@ -827,5 +828,487 @@ INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,imdb_id,imd
 		if err := pool.QueryRow(ctx, `SELECT imdb_id FROM public.media_search_catalog WHERE media_uid=$1`, fmt.Sprintf("movie_%d", tc.owner)).Scan(&projected); err != nil || projected == nil || *projected != tc.imdb {
 			t.Fatalf("unproven Find changed projection %d: %v %v", tc.owner, projected, err)
 		}
+	}
+}
+
+func TestTMDBStrictSupersetReadPreservesLocaleAndZeroUpstream(t *testing.T) {
+	pool := startTempPG(t)
+	ctx := context.Background()
+	if err := migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	_, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog;
+DROP TABLE IF EXISTS catalog.titles, catalog.ratings, catalog.alt_titles, catalog.episodes, catalog.reviewed_identity_rejections;
+CREATE TABLE catalog.titles(kind text,tmdb_id int,imdb_id text,imdb_id_source text,imdb_verified boolean DEFAULT false,tvdb_id int,title text,original_title text,original_language text,overview text,tagline text,status text,type text,release_date date,last_air_date date,year int,runtime int,number_of_seasons int,number_of_episodes int,in_production boolean,adult boolean,genres text[],keywords text[],production_companies text[],production_countries text[],origin_countries text[] NOT NULL DEFAULT '{}',spoken_languages text[],networks text[],created_by text[],directors text[],writers text[],cast_names text[],homepage text,budget bigint,revenue bigint,popularity real,tmdb_rating real,tmdb_votes int,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id));
+CREATE TABLE catalog.imdb_only_titles(imdb_id text,kind text,imdb_type text);
+CREATE TABLE catalog.ratings(imdb_id text,imdb_rating real,imdb_votes int);
+CREATE TABLE catalog.alt_titles(imdb_id text,title text,ordering int);
+CREATE TABLE catalog.reviewed_identity_rejections(kind text,tmdb_id int,rejected_imdb_id text,delta_id text,group_id text,reason text,PRIMARY KEY(kind,tmdb_id,rejected_imdb_id));
+CREATE TABLE public.media_search_catalog(media_uid text PRIMARY KEY,media_type text,tmdb_id int,imdb_id text,imdb_rating real,imdb_votes int NOT NULL DEFAULT 0,alt_titles text[] NOT NULL DEFAULT '{}',tmdb_rating real,tmdb_votes int NOT NULL DEFAULT 0,tmdb_popularity real NOT NULL DEFAULT 0,updated_at timestamptz NOT NULL DEFAULT now());
+INSERT INTO catalog.titles(kind,tmdb_id,imdb_id,imdb_id_source,imdb_verified,title,overview,genres,keywords,tmdb_rating,tmdb_votes)
+VALUES ('movie',42,'tt0000042','manual',true,'Fight Club','English overview','{Drama}','{twist}',8.4,100),
+       ('tv',42,'tt0000142','manual',true,'Test Show','English TV overview','{Drama}','{mystery}',8.1,50);
+INSERT INTO catalog.ratings VALUES ('tt0000042',8.8,200),('tt0000142',8.5,120);
+INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,imdb_id,imdb_rating,imdb_votes,tmdb_rating,tmdb_votes)
+VALUES ('movie_42','movie',42,'tt0000042',8.8,200,8.4,100),
+       ('tv_42','tv',42,'tt0000142',8.5,120,8.1,50);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var upstreamHits int
+	tripwire := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer tripwire.Close()
+
+	at := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	records := []struct {
+		scope tmdbAuthorityScope
+		body  string
+	}{
+		{
+			tmdbAuthorityScope{EntityKind: "movie", TMDBID: 42, SeasonNumber: -1, EpisodeNumber: -1, Endpoint: "movie", Locale: "en-US", ScopeKey: "append_to_response=external_ids%2Ccredits%2Ckeywords%2Cimages"},
+			`{"id":42,"title":"Fight Club","overview":"English overview","vote_average":8.4,"belongs_to_collection":{"id":10,"name":"Club Collection","poster_path":null,"backdrop_path":null},"external_ids":{"imdb_id":"tt0000042"},"credits":{"cast":[{"id":77,"name":"Actor","profile_path":null}]},"keywords":{"keywords":[{"id":1,"name":"twist"}]},"images":{"posters":[{"file_path":"/m42.jpg","iso_639_1":"en"}]}}`,
+		},
+		{
+			tmdbAuthorityScope{EntityKind: "collection", TMDBID: 10, SeasonNumber: -1, EpisodeNumber: -1, Endpoint: "collection/10", Locale: "en-US"},
+			`{"id":10,"name":"Club Collection","poster_path":"/coll-poster.jpg","backdrop_path":"/coll-back.jpg"}`,
+		},
+		{
+			tmdbAuthorityScope{EntityKind: "movie", TMDBID: 42, SeasonNumber: -1, EpisodeNumber: -1, Endpoint: "movie", Locale: "fa-IR", ScopeKey: "append_to_response=external_ids%2Ccredits%2Ckeywords%2Cimages"},
+			`{"id":42,"title":"باشگاه مشت‌زنی","overview":"","genres":[{"id":18,"name":"درام"}],"external_ids":{"imdb_id":"tt0000042"},"images":{"posters":[{"file_path":"/m42-fa.jpg","iso_639_1":"fa"}]}}`,
+		},
+		{
+			tmdbAuthorityScope{EntityKind: "tv", TMDBID: 42, SeasonNumber: -1, EpisodeNumber: -1, Endpoint: "tv", Locale: "en-US", ScopeKey: "append_to_response=external_ids%2Ccredits%2Ckeywords%2Cimages"},
+			`{"id":42,"name":"Test Show","created_by":[{"id":77,"name":"Creator","profile_path":null}],"seasons":[{"season_number":1,"name":"Season 1","poster_path":null}],"external_ids":{"imdb_id":"tt0000142","tvdb_id":900},"keywords":{"results":null},"images":{"posters":[{"file_path":"/tv42.jpg"}]}}`,
+		},
+		{
+			tmdbAuthorityScope{EntityKind: "season", TMDBID: 42, SeasonNumber: 1, EpisodeNumber: -1, Endpoint: "tv/42/season/1", Locale: "en-US", ScopeKey: "append_to_response=images"},
+			`{"id":9001,"season_number":1,"name":"Season 1","poster_path":"/season1.jpg","episodes":[{"id":1001,"season_number":1,"episode_number":1,"name":"Pilot","air_date":"2026-01-01","overview":"Pilot overview","still_path":null,"guest_stars":[{"id":77,"name":"Guest","profile_path":null}]}],"images":{"posters":[{"file_path":"/season1.jpg"}]}}`,
+		},
+		{
+			tmdbAuthorityScope{EntityKind: "episode", TMDBID: 42, SeasonNumber: 1, EpisodeNumber: 1, Endpoint: "tv/42/season/1/episode/1", Locale: "en-US", ScopeKey: "append_to_response=images"},
+			`{"id":1001,"season_number":1,"episode_number":1,"name":"Pilot","air_date":"2026-01-01","overview":"Pilot overview","still_path":"/ep1-still.jpg","images":{"stills":[{"file_path":"/ep1-still.jpg"}]}}`,
+		},
+		{
+			tmdbAuthorityScope{EntityKind: "person", TMDBID: 77, SeasonNumber: -1, EpisodeNumber: -1, Endpoint: "person/77", Locale: "en-US", ScopeKey: "append_to_response=images"},
+			`{"id":77,"name":"Guest","profile_path":"/p77.jpg","images":{"profiles":[{"file_path":"/p77.jpg"}]}}`,
+		},
+	}
+	for _, rec := range records {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := storeTMDBAuthoritativeResponse(ctx, tx, rec.scope, at, []byte(rec.body)); err != nil {
+			tx.Rollback(ctx)
+			t.Fatalf("store %+v: %v", rec.scope, err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	s := &server{pool: pool, store: newFakeStore(), tmdb: newTmdbClient("", tripwire.URL, discardLogger(), pool), log: discardLogger(), hits: newHitMap(), limits: newClientLimits()}
+	srv := httptest.NewServer(newMux(s))
+	defer srv.Close()
+
+	// 1. Movie strict read without images must hit the +images superset durable record, hydrate collection/cast artwork, keep ratings separate, and strip images.
+	res := get(t, srv.URL+"/api/catalogue/movie/42?language=en-US&append_to_response=external_ids,credits,keywords")
+	var movieBody map[string]any
+	if err := json.NewDecoder(res.Body).Decode(&movieBody); err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("strict movie status=%d err=%v body=%v", res.StatusCode, err, movieBody)
+	}
+	res.Body.Close()
+	if _, leaked := movieBody["images"]; leaked {
+		t.Fatalf("unrequested images leaked into strict movie response: %v", movieBody)
+	}
+	if movieBody["imdb_rating"] != float64(8.8) || movieBody["vote_average"] != float64(8.4) {
+		t.Fatalf("expected separate ratings 8.8/8.4, got %v/%v", movieBody["imdb_rating"], movieBody["vote_average"])
+	}
+	coll, _ := movieBody["belongs_to_collection"].(map[string]any)
+	if coll["poster_path"] != "/coll-poster.jpg" || coll["backdrop_path"] != "/coll-back.jpg" {
+		t.Fatalf("collection artwork not hydrated: %v", coll)
+	}
+	cast := movieBody["credits"].(map[string]any)["cast"].([]any)
+	if cast[0].(map[string]any)["profile_path"] != "/p77.jpg" {
+		t.Fatalf("cast profile_path null not hydrated: %v", cast[0])
+	}
+
+	// 2. fa-IR strict read must preserve empty Persian overview instead of overwriting with English canonical text.
+	resFa := get(t, srv.URL+"/api/catalogue/movie/42?language=fa-IR")
+	var faBody map[string]any
+	if err := json.NewDecoder(resFa.Body).Decode(&faBody); err != nil || resFa.StatusCode != http.StatusOK {
+		t.Fatalf("strict fa-IR movie status=%d err=%v", resFa.StatusCode, err)
+	}
+	resFa.Body.Close()
+	if faBody["title"] != "باشگاه مشت‌زنی" || faBody["overview"] != "" {
+		t.Fatalf("fa-IR locale overwritten or missed: title=%v overview=%v", faBody["title"], faBody["overview"])
+	}
+
+	// 3. TV strict read hydrates created_by profile_path, seasons poster_path, and TV keywords without panicking on null.
+	resTV := get(t, srv.URL+"/api/catalogue/tv/42?language=en-US&append_to_response=external_ids,credits,keywords")
+	var tvBody map[string]any
+	if err := json.NewDecoder(resTV.Body).Decode(&tvBody); err != nil || resTV.StatusCode != http.StatusOK {
+		t.Fatalf("strict tv status=%d err=%v", resTV.StatusCode, err)
+	}
+	resTV.Body.Close()
+	if tvBody["created_by"].([]any)[0].(map[string]any)["profile_path"] != "/p77.jpg" {
+		t.Fatalf("tv created_by profile_path not hydrated: %v", tvBody["created_by"])
+	}
+	if tvBody["seasons"].([]any)[0].(map[string]any)["poster_path"] != "/season1.jpg" {
+		t.Fatalf("tv season poster_path not hydrated: %v", tvBody["seasons"])
+	}
+	kwResults := tvBody["keywords"].(map[string]any)["results"].([]any)
+	if len(kwResults) != 1 || kwResults[0].(map[string]any)["name"] != "mystery" {
+		t.Fatalf("tv keywords canonical overlay failed: %v", tvBody["keywords"])
+	}
+
+	// 4. Season strict read without images must hit +images record, keep episode air_date/overview, hydrate still_path and guest_stars profile_path, and strip images.
+	resSeason := get(t, srv.URL+"/api/catalogue/tv/42/season/1?language=en-US")
+	var seasonBody map[string]any
+	if err := json.NewDecoder(resSeason.Body).Decode(&seasonBody); err != nil || resSeason.StatusCode != http.StatusOK {
+		t.Fatalf("strict season status=%d err=%v body=%v", resSeason.StatusCode, err, seasonBody)
+	}
+	resSeason.Body.Close()
+	if _, leaked := seasonBody["images"]; leaked {
+		t.Fatalf("unrequested images leaked into season response")
+	}
+	ep := seasonBody["episodes"].([]any)[0].(map[string]any)
+	if ep["air_date"] != "2026-01-01" || ep["overview"] != "Pilot overview" || ep["still_path"] != "/ep1-still.jpg" {
+		t.Fatalf("season episode fields/still_path missing: %v", ep)
+	}
+	if ep["guest_stars"].([]any)[0].(map[string]any)["profile_path"] != "/p77.jpg" {
+		t.Fatalf("season guest_star profile_path null not hydrated: %v", ep["guest_stars"])
+	}
+
+	// 5. Episode and Person strict reads without images must hit +images records and strip images.
+	resEp := get(t, srv.URL+"/api/catalogue/tv/42/season/1/episode/1?language=en-US")
+	var epBody map[string]any
+	if err := json.NewDecoder(resEp.Body).Decode(&epBody); err != nil || resEp.StatusCode != http.StatusOK {
+		t.Fatalf("strict episode status=%d err=%v", resEp.StatusCode, err)
+	}
+	resEp.Body.Close()
+	if _, leaked := epBody["images"]; leaked || epBody["air_date"] != "2026-01-01" || epBody["overview"] != "Pilot overview" || epBody["still_path"] != "/ep1-still.jpg" {
+		t.Fatalf("strict episode response mismatch: %v", epBody)
+	}
+
+	resPerson := get(t, srv.URL+"/api/catalogue/person/77?language=en-US")
+	var personBody map[string]any
+	if err := json.NewDecoder(resPerson.Body).Decode(&personBody); err != nil || resPerson.StatusCode != http.StatusOK {
+		t.Fatalf("strict person status=%d err=%v", resPerson.StatusCode, err)
+	}
+	resPerson.Body.Close()
+	if _, leaked := personBody["images"]; leaked || personBody["profile_path"] != "/p77.jpg" {
+		t.Fatalf("strict person response mismatch: %v", personBody)
+	}
+
+	if upstreamHits != 0 {
+		t.Fatalf("strict authoritative rereads triggered %d upstream calls", upstreamHits)
+	}
+}
+
+func TestTMDBVerifiedAndManualIdentityPreservedAcrossStaleAndConflictingResponses(t *testing.T) {
+	pool := startTempPG(t)
+	ctx := context.Background()
+	if err := migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	_, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog;
+DROP TABLE IF EXISTS catalog.titles, catalog.ratings, catalog.alt_titles, catalog.episodes, catalog.reviewed_identity_rejections;
+CREATE TABLE catalog.titles(kind text,tmdb_id int,imdb_id text,imdb_id_source text,imdb_verified boolean DEFAULT false,tvdb_id int,title text,tmdb_rating real,tmdb_votes int,popularity real,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id));
+CREATE TABLE catalog.imdb_only_titles(imdb_id text,kind text,imdb_type text);
+CREATE TABLE catalog.reviewed_identity_rejections(kind text,tmdb_id int,rejected_imdb_id text,delta_id text,group_id text,reason text,PRIMARY KEY(kind,tmdb_id,rejected_imdb_id));
+INSERT INTO catalog.titles(kind,tmdb_id,imdb_id,imdb_id_source,imdb_verified,title)
+VALUES ('tv',1668,'tt0108778','manual',true,'Friends'),
+       ('movie',550,'tt0137523','name_year_match',true,'Fight Club');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	// 1. Confirming the same IMDb ID must preserve imdb_verified=true and imdb_id_source='name_year_match'.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	movieScope := tmdbAuthorityScope{EntityKind: "movie", TMDBID: 550, SeasonNumber: -1, EpisodeNumber: -1, Endpoint: "movie", Locale: "en-US"}
+	if _, err := storeTMDBAuthoritativeResponse(ctx, tx, movieScope, at, []byte(`{"id":550,"title":"Fight Club","external_ids":{"imdb_id":"tt0137523"}}`)); err != nil {
+		tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var movieSrc string
+	var movieVerified bool
+	if err := pool.QueryRow(ctx, `SELECT imdb_id_source, imdb_verified FROM catalog.titles WHERE kind='movie' AND tmdb_id=550`).Scan(&movieSrc, &movieVerified); err != nil {
+		t.Fatal(err)
+	}
+	if movieSrc != "name_year_match" || !movieVerified {
+		t.Fatalf("confirming matching IMDb ID downgraded verified source: src=%q verified=%t", movieSrc, movieVerified)
+	}
+
+	// 2. Conflicting different IMDb ID must NOT overwrite verified/manual owner tt0108778.
+	tx, err = pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tvScope := tmdbAuthorityScope{EntityKind: "tv", TMDBID: 1668, SeasonNumber: -1, EpisodeNumber: -1, Endpoint: "tv", Locale: "en-US"}
+	res, err := storeTMDBAuthoritativeResponse(ctx, tx, tvScope, at, []byte(`{"id":1668,"name":"Friends","external_ids":{"imdb_id":"tt9999999"}}`))
+	if err != nil {
+		tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !res.IdentityConflict {
+		t.Fatalf("expected IdentityConflict when overwriting manual/verified IMDb ID")
+	}
+	var tvIMDb, tvSrc string
+	var tvVerified bool
+	if err := pool.QueryRow(ctx, `SELECT imdb_id, imdb_id_source, imdb_verified FROM catalog.titles WHERE kind='tv' AND tmdb_id=1668`).Scan(&tvIMDb, &tvSrc, &tvVerified); err != nil {
+		t.Fatal(err)
+	}
+	if tvIMDb != "tt0108778" || tvSrc != "manual" || !tvVerified {
+		t.Fatalf("verified manual ID overwritten: imdb=%q src=%q verified=%t", tvIMDb, tvSrc, tvVerified)
+	}
+
+	// 3. Stale response must be fenced and preserve verified ID.
+	tx, err = pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = storeTMDBAuthoritativeResponse(ctx, tx, tvScope, at.Add(-time.Minute), []byte(`{"id":1668,"name":"Friends Old","external_ids":{"imdb_id":"tt8888888"}}`))
+	_ = tx.Rollback(ctx)
+	if !errors.Is(err, errTMDBAuthorityStale) {
+		t.Fatalf("expected errTMDBAuthorityStale, got %v", err)
+	}
+}
+
+func TestTMDBAuthoritativeRenameProjectsTitleYearAndPreservesFormerAlias(t *testing.T) {
+	pool := startTempPG(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE EXTENSION IF NOT EXISTS unaccent;
+CREATE OR REPLACE FUNCTION public.immutable_unaccent(input text) RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE STRICT AS $$ SELECT public.unaccent('public.unaccent', input) $$;
+CREATE SCHEMA IF NOT EXISTS catalog;
+CREATE TABLE catalog.titles(kind text,tmdb_id int,imdb_id text,imdb_id_source text,imdb_verified boolean DEFAULT false,tvdb_id int,title text,original_title text,original_language text,overview text,tagline text,status text,type text,release_date date,last_air_date date,year int,runtime int,number_of_seasons int,number_of_episodes int,in_production boolean,adult boolean,genres text[],keywords text[],production_companies text[],production_countries text[],origin_countries text[] NOT NULL DEFAULT '{}',spoken_languages text[],networks text[],created_by text[],directors text[],writers text[],cast_names text[],homepage text,budget bigint,revenue bigint,popularity real,tmdb_rating real,tmdb_votes int,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id));
+CREATE TABLE catalog.imdb_only_titles(imdb_id text,kind text,imdb_type text);
+CREATE TABLE catalog.ratings(imdb_id text,imdb_rating real,imdb_votes int);
+CREATE TABLE catalog.alt_titles(imdb_id text,title text,region text,language text,types text,is_original boolean,ordering int);
+CREATE TABLE catalog.reviewed_identity_rejections(kind text,tmdb_id int,rejected_imdb_id text,delta_id text,group_id text,reason text,PRIMARY KEY(kind,tmdb_id,rejected_imdb_id));
+CREATE TABLE public.media_search_catalog(
+  media_uid text PRIMARY KEY, media_type text NOT NULL, tmdb_id integer NOT NULL, imdb_id text,
+  title text NOT NULL, original_title text, alt_titles text[] NOT NULL DEFAULT '{}',
+  former_titles text[] NOT NULL DEFAULT '{}', director_names text[] NOT NULL DEFAULT '{}',
+  top_cast_names text[] NOT NULL DEFAULT '{}', genres text[] NOT NULL DEFAULT '{}',
+  original_language text, release_year smallint, poster_path text,
+  imdb_rating real, imdb_votes integer NOT NULL DEFAULT 0, tmdb_rating real,
+  tmdb_votes integer NOT NULL DEFAULT 0, tmdb_popularity real NOT NULL DEFAULT 0,
+  rt_score smallint, meta_score smallint, search_rank_score real NOT NULL DEFAULT 0,
+  consensus_quality_score real, in_hot_index boolean NOT NULL DEFAULT false,
+  hot_pinned boolean NOT NULL DEFAULT false, promotion_pending boolean NOT NULL DEFAULT false,
+  local_click_count integer NOT NULL DEFAULT 0, last_clicked_at timestamptz,
+  meili_synced_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now(),
+  title_norm text NOT NULL DEFAULT '', original_title_norm text NOT NULL DEFAULT '',
+  trgm_title_text text NOT NULL DEFAULT '', search_tsv tsvector NOT NULL DEFAULT ''::tsvector
+);
+INSERT INTO catalog.titles(kind,tmdb_id,imdb_id,title,original_title,release_date,year,popularity,tmdb_rating,tmdb_votes)
+VALUES ('movie',980431,'tt18259538','Avatar The Last Airbender: Echoes and Aftershocks','Avatar The Last Airbender: Echoes and Aftershocks','2025-10-10',2025,20.0,0,0),
+       ('tv',246,'tt0417299','Avatar: The Last Airbender','Avatar: The Last Airbender','2005-02-21',2005,80.0,8.7,4000);
+INSERT INTO catalog.alt_titles(imdb_id,title,region,language,types,is_original,ordering)
+VALUES ('tt18259538','The Legend of Aang: The Last Airbender','US',NULL,'working',false,23);
+INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,imdb_id,title,original_title,release_year,search_rank_score,title_norm,original_title_norm,trgm_title_text,search_tsv)
+VALUES ('movie_980431','movie',980431,'tt18259538','Avatar The Last Airbender: Echoes and Aftershocks','Avatar The Last Airbender: Echoes and Aftershocks',2025,37.6,'avatar the last airbender: echoes and aftershocks','avatar the last airbender: echoes and aftershocks','avatar the last airbender: echoes and aftershocks',to_tsvector('simple','Avatar The Last Airbender: Echoes and Aftershocks')),
+       ('tv_246','tv',246,'tt0417299','Avatar: The Last Airbender','Avatar: The Last Airbender',2005,51.6,'avatar: the last airbender','avatar: the last airbender','avatar: the last airbender',to_tsvector('simple','Avatar: The Last Airbender'));
+`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	scope := tmdbAuthorityScope{EntityKind: "movie", TMDBID: 980431, SeasonNumber: -1, EpisodeNumber: -1, Endpoint: "movie", Locale: "en-US"}
+	at := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	body := []byte(`{"id":980431,"title":"Avatar Aang: The Last Airbender","original_title":"Avatar Aang: The Last Airbender","release_date":"2026-07-24","popularity":45.0,"external_ids":{"imdb_id":"tt18259538"}}`)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeTMDBAuthoritativeResponse(ctx, tx, scope, at, body); err != nil {
+		tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var catTitle, projTitle string
+	var catYear, projYear int
+	var former []string
+	var projPop float64
+	var projObservedAt *time.Time
+	if err := pool.QueryRow(ctx, `SELECT title, year FROM catalog.titles WHERE kind='movie' AND tmdb_id=980431`).Scan(&catTitle, &catYear); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT title, release_year, former_titles, tmdb_popularity, tmdb_popularity_observed_at FROM public.media_search_catalog WHERE media_uid='movie_980431'`).Scan(&projTitle, &projYear, &former, &projPop, &projObservedAt); err != nil {
+		t.Fatal(err)
+	}
+	if catTitle != "Avatar Aang: The Last Airbender" || catYear != 2026 || projTitle != "Avatar Aang: The Last Airbender" || projYear != 2026 {
+		t.Fatalf("rename mismatch: cat=(%q,%d) proj=(%q,%d)", catTitle, catYear, projTitle, projYear)
+	}
+	if projPop != 45.0 || projObservedAt == nil || !projObservedAt.Equal(at) {
+		t.Fatalf("popularity observation not projected: pop=%v observed=%v want=%v", projPop, projObservedAt, at)
+	}
+	if len(former) != 1 || former[0] != "Avatar The Last Airbender: Echoes and Aftershocks" {
+		t.Fatalf("former title not preserved: %#v", former)
+	}
+
+	repo := newPostgresSearchRepository(pool)
+	for _, q := range []string{
+		"Avatar Aang: The Last Airbender",
+		"The Legend of Aang: The Last Airbender",
+		"Avatar The Last Airbender: Echoes and Aftershocks",
+		"avatar aang",
+	} {
+		hits, err := repo.SearchMedia(ctx, SearchSpec{Query: q, Limit: 5})
+		if err != nil || len(hits) == 0 || hits[0].ID != "movie_980431" || hits[0].Title != "Avatar Aang: The Last Airbender" {
+			t.Fatalf("cold search %q failed: hits=%#v err=%v", q, hits, err)
+		}
+	}
+}
+
+func TestFreshnessPropagationRatingsPopularityConfirmAndAckGuard(t *testing.T) {
+	pool := startTempPG(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE EXTENSION IF NOT EXISTS unaccent;
+CREATE OR REPLACE FUNCTION public.immutable_unaccent(input text) RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE STRICT AS $$ SELECT public.unaccent('public.unaccent', input) $$;
+CREATE SCHEMA IF NOT EXISTS catalog;
+CREATE TABLE catalog.titles(kind text,tmdb_id int,imdb_id text,imdb_id_source text,imdb_verified boolean DEFAULT false,tvdb_id int,title text,original_title text,original_language text,overview text,tagline text,status text,type text,release_date date,last_air_date date,year int,runtime int,number_of_seasons int,number_of_episodes int,in_production boolean,adult boolean,genres text[],keywords text[],production_companies text[],production_countries text[],origin_countries text[] NOT NULL DEFAULT '{}',spoken_languages text[],networks text[],created_by text[],directors text[],writers text[],cast_names text[],homepage text,budget bigint,revenue bigint,popularity real,tmdb_rating real,tmdb_votes int,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id));
+CREATE TABLE catalog.imdb_only_titles(imdb_id text,kind text,imdb_type text);
+CREATE TABLE catalog.ratings(imdb_id text PRIMARY KEY,imdb_rating real,imdb_votes int,rt text,metacritic text,rt_checked_at timestamptz,rt_source text,rt_as_of date,imdb_as_of date);
+CREATE TABLE catalog.alt_titles(imdb_id text,title text,region text,language text,types text,is_original boolean,ordering int);
+CREATE TABLE catalog.reviewed_identity_rejections(kind text,tmdb_id int,rejected_imdb_id text,delta_id text,group_id text,reason text,PRIMARY KEY(kind,tmdb_id,rejected_imdb_id));
+CREATE TABLE public.media_search_catalog(
+  media_uid text PRIMARY KEY, media_type text NOT NULL, tmdb_id integer NOT NULL, imdb_id text,
+  title text NOT NULL, original_title text, alt_titles text[] NOT NULL DEFAULT '{}',
+  former_titles text[] NOT NULL DEFAULT '{}', director_names text[] NOT NULL DEFAULT '{}',
+  top_cast_names text[] NOT NULL DEFAULT '{}', genres text[] NOT NULL DEFAULT '{}',
+  original_language text, release_year smallint, poster_path text,
+  imdb_rating real, imdb_votes integer NOT NULL DEFAULT 0, tmdb_rating real,
+  tmdb_votes integer NOT NULL DEFAULT 0, tmdb_popularity real NOT NULL DEFAULT 0,
+  rt_score smallint, meta_score smallint, search_rank_score real NOT NULL DEFAULT 0,
+  consensus_quality_score real, in_hot_index boolean NOT NULL DEFAULT false,
+  hot_pinned boolean NOT NULL DEFAULT false, promotion_pending boolean NOT NULL DEFAULT false,
+  local_click_count integer NOT NULL DEFAULT 0, last_clicked_at timestamptz,
+  meili_synced_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now(),
+  title_norm text NOT NULL DEFAULT '', original_title_norm text NOT NULL DEFAULT '',
+  trgm_title_text text NOT NULL DEFAULT '', search_tsv tsvector NOT NULL DEFAULT ''::tsvector
+);
+INSERT INTO catalog.titles(kind,tmdb_id,imdb_id,title,original_title,release_date,year,popularity,tmdb_rating,tmdb_votes)
+VALUES ('movie',501,'tt5000001','Fresh Film','Fresh Film','2024-05-01',2024,50.0,6.5,100);
+INSERT INTO catalog.ratings(imdb_id,imdb_rating,imdb_votes,rt,metacritic,imdb_as_of)
+VALUES ('tt5000001',6.0,1000,'70%','65/100',current_date);
+INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,imdb_id,title,original_title,release_year,imdb_rating,imdb_votes,tmdb_rating,tmdb_votes,tmdb_popularity,rt_score,meta_score,search_rank_score,in_hot_index,title_norm,original_title_norm,trgm_title_text,search_tsv)
+VALUES ('movie_501','movie',501,'tt5000001','Fresh Film','Fresh Film',2024,6.0,1000,6.5,100,50.0,70,65,30.0,true,'fresh film','fresh film','fresh film',to_tsvector('simple','Fresh Film'));
+`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+
+	var rev0 int64
+	if err := pool.QueryRow(ctx, `SELECT rev FROM public.discover_catalog_revision WHERE id=1`).Scan(&rev0); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Rating-only changes in catalog.ratings (imdb_rating, rt, metacritic) propagate to media_search_catalog and bump discover_catalog_revision.
+	var prevUpdated time.Time
+	if err := pool.QueryRow(ctx, `SELECT updated_at FROM public.media_search_catalog WHERE media_uid='movie_501'`).Scan(&prevUpdated); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE catalog.ratings SET imdb_rating=8.3, imdb_votes=25000, rt='91%', metacritic='84/100' WHERE imdb_id='tt5000001'`); err != nil {
+		t.Fatal(err)
+	}
+	var imdbRating float64
+	var rtScore, metaScore int
+	var updated1 time.Time
+	var rev1 int64
+	if err := pool.QueryRow(ctx, `SELECT imdb_rating, rt_score, meta_score, updated_at FROM public.media_search_catalog WHERE media_uid='movie_501'`).Scan(&imdbRating, &rtScore, &metaScore, &updated1); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT rev FROM public.discover_catalog_revision WHERE id=1`).Scan(&rev1); err != nil {
+		t.Fatal(err)
+	}
+	if imdbRating < 8.29 || rtScore != 91 || metaScore != 84 || !updated1.After(prevUpdated) || rev1 <= rev0 {
+		t.Fatalf("rating-only propagation failed: imdb=%v rt=%d meta=%d updated=%v>%v rev=%d>%d", imdbRating, rtScore, metaScore, updated1, prevUpdated, rev1, rev0)
+	}
+
+	// 2. Newer TMDB observation with same popularity still refreshes tmdb_popularity_observed_at, and tmdb_rating-only change updates media_search_catalog.
+	scope := tmdbAuthorityScope{EntityKind: "movie", TMDBID: 501, SeasonNumber: -1, EpisodeNumber: -1, Endpoint: "movie", Locale: "en-US"}
+	t1 := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	body1 := []byte(`{"id":501,"title":"Fresh Film","original_title":"Fresh Film","release_date":"2024-05-01","popularity":50.0,"vote_average":7.8,"vote_count":200}`)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeTMDBAuthoritativeResponse(ctx, tx, scope, t1, body1); err != nil {
+		tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t2 := t1.Add(47 * time.Hour)
+	body2 := []byte(`{"id":501,"title":"Fresh Film","original_title":"Fresh Film","release_date":"2024-05-01","popularity":50.0,"vote_average":7.8,"vote_count":200}`)
+	tx, err = pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeTMDBAuthoritativeResponse(ctx, tx, scope, t2, body2); err != nil {
+		tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var tmdbRating float64
+	var obsAt time.Time
+	var updated2 time.Time
+	if err := pool.QueryRow(ctx, `SELECT tmdb_rating, tmdb_popularity_observed_at, updated_at FROM public.media_search_catalog WHERE media_uid='movie_501'`).Scan(&tmdbRating, &obsAt, &updated2); err != nil {
+		t.Fatal(err)
+	}
+	if tmdbRating < 7.79 || !obsAt.Equal(t2) || !updated2.After(updated1) {
+		t.Fatalf("TMDB rating/popularity confirm failed: tmdb_rating=%v obsAt=%v (want %v) updated2=%v>%v", tmdbRating, obsAt, t2, updated2, updated1)
+	}
+
+	// 3. media_meili_sync_catalog includes tmdb_votes and tmdb_popularity.
+	var viewVotes int
+	var viewPop float64
+	if err := pool.QueryRow(ctx, `SELECT tmdb_votes, tmdb_popularity FROM public.media_meili_sync_catalog WHERE id='movie_501'`).Scan(&viewVotes, &viewPop); err != nil {
+		t.Fatal(err)
+	}
+	if viewVotes != 200 || viewPop != 50.0 {
+		t.Fatalf("media_meili_sync_catalog votes/pop = (%d, %v), want (200, 50.0)", viewVotes, viewPop)
+	}
+
+	// 4. phase4_ack_media_sync rejects stale and duplicate acks, accepts exact newer version.
+	if _, err := pool.Exec(ctx, `CREATE OR REPLACE FUNCTION public.phase4_ack_media_sync(p_media_uid text, p_expected_updated_at timestamptz) RETURNS boolean LANGUAGE plpgsql AS $$ DECLARE v_rows integer; BEGIN UPDATE public.media_search_catalog SET meili_synced_at = CASE WHEN in_hot_index THEN p_expected_updated_at ELSE NULL END, promotion_pending = CASE WHEN in_hot_index THEN FALSE ELSE promotion_pending END WHERE media_uid = p_media_uid AND updated_at = p_expected_updated_at AND ((in_hot_index AND (meili_synced_at IS NULL OR meili_synced_at < p_expected_updated_at)) OR (NOT in_hot_index AND meili_synced_at IS NOT NULL AND meili_synced_at < p_expected_updated_at)); GET DIAGNOSTICS v_rows = ROW_COUNT; RETURN v_rows = 1; END; $$;`); err != nil {
+		t.Fatal(err)
+	}
+	var ack bool
+	if err := pool.QueryRow(ctx, `SELECT public.phase4_ack_media_sync('movie_501', $1)`, updated1).Scan(&ack); err != nil || ack {
+		t.Fatalf("stale ack must return false, got %v err=%v", ack, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT public.phase4_ack_media_sync('movie_501', $1)`, updated2).Scan(&ack); err != nil || !ack {
+		t.Fatalf("matching ack must return true, got %v err=%v", ack, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT public.phase4_ack_media_sync('movie_501', $1)`, updated2).Scan(&ack); err != nil || ack {
+		t.Fatalf("duplicate replay ack must return false, got %v err=%v", ack, err)
 	}
 }

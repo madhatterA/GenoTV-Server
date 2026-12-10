@@ -11,9 +11,10 @@ import (
 const maxSearchQueryRunes = 120
 
 var (
-	searchIMDbIDRE = regexp.MustCompile(`(?i)^tt[0-9]{6,10}$`)
-	searchTMDBIDRE = regexp.MustCompile(`(?i)^tmdb:([0-9]+)$`)
-	searchYearRE   = regexp.MustCompile(`^(.{2,}?)\s+\(?((?:18[89][0-9]|19[0-9]{2}|20[0-3][0-9]))\)?$`)
+	searchIMDbIDRE      = regexp.MustCompile(`(?i)^tt[0-9]{6,10}$`)
+	searchTMDBIDRE      = regexp.MustCompile(`(?i)^tmdb:([0-9]+)$`)
+	searchTypedTMDBIDRE = regexp.MustCompile(`(?i)^tmdb:(movie|tv):([0-9]+)$`)
+	searchYearRE        = regexp.MustCompile(`^(.{2,}?)\s+\(?((?:18[89][0-9]|19[0-9]{2}|20[0-3][0-9]))\)?$`)
 )
 
 type SearchIDKind string
@@ -25,9 +26,10 @@ const (
 )
 
 type SearchID struct {
-	Kind SearchIDKind `json:"kind,omitempty"`
-	IMDb string       `json:"imdb_id,omitempty"`
-	TMDB int64        `json:"tmdb_id,omitempty"`
+	Kind      SearchIDKind `json:"kind,omitempty"`
+	MediaType string       `json:"media_type,omitempty"`
+	IMDb      string       `json:"imdb_id,omitempty"`
+	TMDB      int64        `json:"tmdb_id,omitempty"`
 }
 
 type ParsedSearchQuery struct {
@@ -48,6 +50,15 @@ func ParseSearchQuery(input string) (ParsedSearchQuery, error) {
 	parsed := ParsedSearchQuery{Raw: raw, Query: raw}
 	if searchIMDbIDRE.MatchString(raw) {
 		parsed.ID = SearchID{Kind: SearchIDIMDb, IMDb: strings.ToLower(raw)}
+		parsed.Query = ""
+		return parsed, nil
+	}
+	if match := searchTypedTMDBIDRE.FindStringSubmatch(raw); len(match) == 3 {
+		id, err := strconv.ParseInt(match[2], 10, 32)
+		if err != nil || id < 1 {
+			return ParsedSearchQuery{}, fmt.Errorf("invalid TMDB ID")
+		}
+		parsed.ID = SearchID{Kind: SearchIDTMDB, MediaType: strings.ToLower(match[1]), TMDB: id}
 		parsed.Query = ""
 		return parsed, nil
 	}

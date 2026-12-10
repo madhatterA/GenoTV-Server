@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -45,9 +47,15 @@ type adminAttempt struct {
 	inFlight int
 }
 
+type revListener struct {
+	tokenHash [32]byte
+	ch        chan struct{}
+}
+
 type adminAuth struct {
 	pool          *pgxpool.Pool
 	log           *slog.Logger
+	monitor       *monitorMetrics
 	username      string
 	password      argonPasswordHash
 	captchaSecret string
@@ -55,6 +63,9 @@ type adminAuth struct {
 	mu            sync.Mutex
 	attempts      map[string]adminAttempt
 	replays       map[string]time.Time
+	revMu         sync.Mutex
+	revNextID     int64
+	revListeners  map[int64]revListener
 }
 
 func newAdminAuthFromEnv(pool *pgxpool.Pool, log *slog.Logger) (*adminAuth, error) {
@@ -83,7 +94,8 @@ func newAdminAuth(username, encodedPasswordHash, captchaSecretHex, origin string
 	}
 	return &adminAuth{pool: pool, log: log, username: username, password: password,
 		captchaSecret: captchaSecretHex, origin: strings.TrimSuffix(origin, "/"),
-		attempts: make(map[string]adminAttempt), replays: make(map[string]time.Time)}, nil
+		attempts: make(map[string]adminAttempt), replays: make(map[string]time.Time),
+		revListeners: make(map[int64]revListener)}, nil
 }
 
 func parseArgon2idHash(encoded string) (argonPasswordHash, error) {
@@ -131,6 +143,11 @@ func (a *adminAuth) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /admin/api/login", a.handleLogin)
 	mux.Handle("GET /admin/api/session", a.requireSession(http.HandlerFunc(a.handleSession)))
 	mux.Handle("POST /admin/api/logout", a.requireSession(http.HandlerFunc(a.handleLogout)))
+	mux.Handle("GET /admin/api/sessions", a.requireSession(http.HandlerFunc(a.handleListSessions)))
+	mux.Handle("POST /admin/api/sessions/revoke", a.requireSession(http.HandlerFunc(a.handleRevokeSession)))
+	mux.Handle("POST /admin/api/sessions/revoke-other", a.requireSession(http.HandlerFunc(a.handleRevokeOtherSessions)))
+	mux.Handle("POST /admin/api/sessions/revoke-all", a.requireSession(http.HandlerFunc(a.handleRevokeAllSessions)))
+	a.dashboardRoutes(mux)
 }
 
 func (a *adminAuth) handleCaptcha(w http.ResponseWriter, r *http.Request) {
@@ -257,8 +274,25 @@ func (a *adminAuth) startAttempt(ip string, now time.Time) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if len(a.attempts) >= 10000 {
-		if _, exists := a.attempts[ip]; !exists {
-			return true
+		for k, v := range a.attempts {
+			if v.inFlight > 0 {
+				continue
+			}
+			active := false
+			for _, f := range v.failures {
+				if now.Sub(f) < adminRateWindow {
+					active = true
+					break
+				}
+			}
+			if !active {
+				delete(a.attempts, k)
+			}
+		}
+		if len(a.attempts) >= 10000 {
+			if _, exists := a.attempts[ip]; !exists {
+				return true
+			}
 		}
 	}
 	state := a.attempts[ip]
@@ -358,10 +392,97 @@ func (a *adminAuth) validSession(r *http.Request, tokenText string) bool {
 	return err == nil && valid
 }
 
+func sessionIDFromHash(hash []byte) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte("admin-session-id:"))
+	_, _ = h.Write(hash)
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:16])
+}
+
+func currentTokenHash(r *http.Request) ([32]byte, bool) {
+	var zero [32]byte
+	cookie, err := r.Cookie(adminCookieName)
+	if err != nil {
+		return zero, false
+	}
+	token, err := base64.RawURLEncoding.DecodeString(cookie.Value)
+	if err != nil || len(token) != 32 {
+		return zero, false
+	}
+	return sha256.Sum256(token), true
+}
+
+func (a *adminAuth) checkSessionAlive(ctx context.Context, hash [32]byte) bool {
+	if a.pool == nil {
+		return false
+	}
+	var alive bool
+	err := a.pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM admin_sessions
+		WHERE token_hash=$1 AND expires_at>now() AND created_at>now()-interval '24 hours'
+	)`, hash[:]).Scan(&alive)
+	return err == nil && alive
+}
+
+func (a *adminAuth) registerRevocationListener(hash [32]byte) (int64, <-chan struct{}) {
+	ch := make(chan struct{}, 1)
+	a.revMu.Lock()
+	a.revNextID++
+	id := a.revNextID
+	if a.revListeners == nil {
+		a.revListeners = make(map[int64]revListener)
+	}
+	a.revListeners[id] = revListener{tokenHash: hash, ch: ch}
+	a.revMu.Unlock()
+	return id, ch
+}
+
+func (a *adminAuth) unregisterRevocationListener(id int64) {
+	a.revMu.Lock()
+	delete(a.revListeners, id)
+	a.revMu.Unlock()
+}
+
+func (a *adminAuth) notifyRevoked(targetHash [32]byte, all bool, exceptCurrent bool) {
+	a.revMu.Lock()
+	defer a.revMu.Unlock()
+	for _, listener := range a.revListeners {
+		match := bytes.Equal(listener.tokenHash[:], targetHash[:])
+		if (all && !exceptCurrent) || (all && exceptCurrent && !match) || (!all && match) {
+			select {
+			case listener.ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
 func (a *adminAuth) handleSession(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = io.WriteString(w, `{"authenticated":true}`)
+	hash, ok := currentTokenHash(r)
+	if !ok {
+		_, _ = io.WriteString(w, `{"authenticated":true}`)
+		return
+	}
+	var username string
+	var createdAt, lastSeenAt, expiresAt time.Time
+	err := a.pool.QueryRow(r.Context(), `SELECT username, created_at, last_seen_at, expires_at
+		FROM admin_sessions WHERE token_hash=$1`, hash[:]).
+		Scan(&username, &createdAt, &lastSeenAt, &expiresAt)
+	if err != nil {
+		_, _ = io.WriteString(w, `{"authenticated":true}`)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"authenticated":      true,
+		"username":           username,
+		"current_session_id": sessionIDFromHash(hash[:]),
+		"created_at":         createdAt.UTC(),
+		"last_seen_at":       lastSeenAt.UTC(),
+		"expires_at":         expiresAt.UTC(),
+	})
 }
 
 func (a *adminAuth) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -369,15 +490,144 @@ func (a *adminAuth) handleLogout(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "request rejected", http.StatusForbidden)
 		return
 	}
-	cookie, _ := r.Cookie(adminCookieName)
-	if cookie != nil {
-		if token, err := base64.RawURLEncoding.DecodeString(cookie.Value); err == nil && len(token) == 32 {
-			hash := sha256.Sum256(token)
-			_, _ = a.pool.Exec(r.Context(), `DELETE FROM admin_sessions WHERE token_hash=$1`, hash[:])
-		}
+	if hash, ok := currentTokenHash(r); ok {
+		_, _ = a.pool.Exec(r.Context(), `DELETE FROM admin_sessions WHERE token_hash=$1`, hash[:])
+		a.notifyRevoked(hash, false, false)
 	}
 	http.SetCookie(w, &http.Cookie{Name: adminCookieName, Value: "", Path: "/", HttpOnly: true,
 		Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
 	a.audit(r, "logout", a.username, "")
 	w.WriteHeader(http.StatusNoContent)
+}
+
+type adminSessionInfo struct {
+	SessionID  string    `json:"session_id"`
+	Username   string    `json:"username"`
+	IPAddress  string    `json:"ip_address"`
+	UserAgent  string    `json:"user_agent"`
+	CreatedAt  time.Time `json:"created_at"`
+	LastSeenAt time.Time `json:"last_seen_at"`
+	ExpiresAt  time.Time `json:"expires_at"`
+	Current    bool      `json:"current"`
+}
+
+func (a *adminAuth) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	currentHash, _ := currentTokenHash(r)
+	rows, err := a.pool.Query(r.Context(), `SELECT token_hash, username, host(ip_address), coalesce(user_agent,''), created_at, last_seen_at, expires_at
+		FROM admin_sessions
+		WHERE expires_at > now() AND created_at > now() - interval '24 hours'
+		ORDER BY last_seen_at DESC`)
+	if err != nil {
+		http.Error(w, "sessions unavailable", http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+	sessions := []adminSessionInfo{}
+	for rows.Next() {
+		var rawHash []byte
+		var info adminSessionInfo
+		if err := rows.Scan(&rawHash, &info.Username, &info.IPAddress, &info.UserAgent, &info.CreatedAt, &info.LastSeenAt, &info.ExpiresAt); err != nil {
+			http.Error(w, "sessions unavailable", http.StatusInternalServerError)
+			return
+		}
+		info.SessionID = sessionIDFromHash(rawHash)
+		info.Current = bytes.Equal(rawHash, currentHash[:])
+		info.CreatedAt = info.CreatedAt.UTC()
+		info.LastSeenAt = info.LastSeenAt.UTC()
+		info.ExpiresAt = info.ExpiresAt.UTC()
+		sessions = append(sessions, info)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"sessions": sessions})
+}
+
+func (a *adminAuth) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
+	if !a.sameOrigin(r) {
+		http.Error(w, "request rejected", http.StatusForbidden)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var req struct {
+		SessionID string `json:"session_id"`
+	}
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil || decoder.Decode(new(any)) != io.EOF || len(req.SessionID) != 32 {
+		http.Error(w, "invalid session id", http.StatusBadRequest)
+		return
+	}
+	rows, err := a.pool.Query(r.Context(), `SELECT token_hash FROM admin_sessions`)
+	if err != nil {
+		http.Error(w, "revoke unavailable", http.StatusInternalServerError)
+		return
+	}
+	var target []byte
+	for rows.Next() {
+		var h []byte
+		if rows.Scan(&h) == nil && subtle.ConstantTimeCompare([]byte(sessionIDFromHash(h)), []byte(req.SessionID)) == 1 {
+			target = append([]byte(nil), h...)
+			break
+		}
+	}
+	rows.Close()
+	if len(target) == 0 {
+		http.Error(w, "session not found", http.StatusNotFound)
+		return
+	}
+	if _, err := a.pool.Exec(r.Context(), `DELETE FROM admin_sessions WHERE token_hash=$1`, target); err != nil {
+		http.Error(w, "revoke unavailable", http.StatusInternalServerError)
+		return
+	}
+	var targetArr [32]byte
+	copy(targetArr[:], target)
+	a.notifyRevoked(targetArr, false, false)
+	if cur, ok := currentTokenHash(r); ok && bytes.Equal(cur[:], target) {
+		http.SetCookie(w, &http.Cookie{Name: adminCookieName, Value: "", Path: "/", HttpOnly: true,
+			Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+	}
+	a.audit(r, "session_revoke", a.username, "session="+req.SessionID)
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *adminAuth) handleRevokeOtherSessions(w http.ResponseWriter, r *http.Request) {
+	if !a.sameOrigin(r) {
+		http.Error(w, "request rejected", http.StatusForbidden)
+		return
+	}
+	cur, ok := currentTokenHash(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	tag, err := a.pool.Exec(r.Context(), `DELETE FROM admin_sessions WHERE token_hash <> $1`, cur[:])
+	if err != nil {
+		http.Error(w, "revoke unavailable", http.StatusInternalServerError)
+		return
+	}
+	a.notifyRevoked(cur, true, true)
+	a.audit(r, "sessions_revoke_other", a.username, fmt.Sprintf("revoked=%d", tag.RowsAffected()))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"revoked": tag.RowsAffected()})
+}
+
+func (a *adminAuth) handleRevokeAllSessions(w http.ResponseWriter, r *http.Request) {
+	if !a.sameOrigin(r) {
+		http.Error(w, "request rejected", http.StatusForbidden)
+		return
+	}
+	tag, err := a.pool.Exec(r.Context(), `DELETE FROM admin_sessions`)
+	if err != nil {
+		http.Error(w, "revoke unavailable", http.StatusInternalServerError)
+		return
+	}
+	a.notifyRevoked([32]byte{}, true, false)
+	http.SetCookie(w, &http.Cookie{Name: adminCookieName, Value: "", Path: "/", HttpOnly: true,
+		Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+	a.audit(r, "sessions_revoke_all", a.username, fmt.Sprintf("revoked=%d", tag.RowsAffected()))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"revoked": tag.RowsAffected()})
 }

@@ -1,78 +1,84 @@
-# GenoTV Server
+# GenoMeta
 
 <img src="branding/official_logo.png" width="120" alt="GenoTV Server logo">
 
-[Content policy](#content-policy-and-lawful-use) · [فارسی](#فارسی)
+GenoMeta is a Go metadata gateway for a movie and TV application. It serves cached TMDB responses, fetches title details on demand, exposes ratings from a locally imported catalog, and offers PostgreSQL-backed search and catalogue routes. Meilisearch is optional at startup; when configured, the service requires a loopback URL and a search-only API key.
 
-GenoTV Server, also called **GenoMeta**, is the self-hosted Title API for GenoTV. It serves a unified movie and TV catalog that combines metadata and ratings from [TMDB](https://www.themoviedb.org/), [OMDb](https://www.omdbapi.com/), and [IMDb](https://data.imdb.com/non-commercial-datasets/). GenoTV uses it to browse, search, and display title details.
+## Local monitoring capture
 
-## Why self-host it?
+HTTP request counters, response bytes, status classes, and latency histograms can be persisted for local evaluation by setting `MONITOR_METRICS_ENABLED=true`. It defaults to off. Capture uses fixed route groups and does not store URLs, query strings, client identifiers, or request bodies. It writes minute aggregates, hourly rollups, and daily usage into local PostgreSQL tables. This flag does not register a dashboard or metrics HTTP endpoint.
 
-The project makes it possible to deploy a copy of the Title API with a hosting provider or in a region of your choice. A local instance with imported data can keep title search and browsing available during an internet shutdown or international connectivity disruption, as long as the device can still reach that instance. Video playback depends separately on access to the streaming provider.
+## Local cutover probe
 
-Providers can also run their own instance with a complete catalog they are authorized to use. PostgreSQL holds the catalog, and GenoMeta uses custom ranking to order results. [Meilisearch](https://www.meilisearch.com/docs/capabilities/full_text_search/relevancy/typo_tolerance_settings) provides fast, typo-tolerant search for indexed titles and people. PostgreSQL handles broader catalog lookups.
-
-## Content policy and lawful use
-
-GenoTV is a search and playback client for Iranian media providers. Each provider controls its catalog, media hosting, and access terms. A search result does not grant permission to watch, download, or share a work. Use only sources you are authorized to access.
-
-**GenoTV and GenoMeta do not host third-party movies, TV episodes, or provider video streams and will never host them.** For DMCA takedown requests about a video hosted by a third party, contact the provider hosting that video directly. For concerns about material in this repository or a specific GenoTV search result, contact the GenoTV maintainers.
-
-Movie and series descriptions and other title metadata are served by the separately hosted GenoMeta Title API. The metadata database includes data from TMDB and other credited sources. The populated database is separate from the source repositories.
-
-## Build and run
-
-Build the server with Go 1.26:
+The loopback-only probe checks `/healthz`, caller-selected route statuses, and the current admin/metrics boundaries. It does not follow redirects, use proxy environment settings, send credentials, or connect to non-loopback hosts. Run from this directory after starting the local GenoMeta service:
 
 ```sh
-go build -o genometa .
+python3 ops_probe.py --base-url http://127.0.0.1:8080 --admin-state disabled --route /api/collection/1=501
 ```
 
-Set up PostgreSQL and import a catalog you have rights to use. See the [database schema and migration order](docs/SCHEMA.md). Configure Meilisearch if you need indexed search, and supply your own upstream credentials if you enable live TMDB or OMDb lookups. Once the service is running, point GenoTV to its address under **Title API** settings.
+The default health expectation is 200. To rehearse the database-unavailable check after stopping the local database, run `python3 ops_probe.py --health-status 503`. Set `--admin-state enabled` only when testing a service configured with the local admin prerequisites below; the probe expects `/admin` and `/admin/api/captcha` to return 200 and an unauthenticated `/admin/api/session` request to return 401. When `--admin-state disabled`, `/admin`, `/admin/api/captcha`, `/admin/api/session`, and `/metrics` are expected to return 404. In either state `/metrics` is expected to return 404. `MONITOR_METRICS_ENABLED` turns local database capture on or off; it does not expose a metrics HTTP route.
 
-## Database availability
+Production rollout checklist (deferred; no external monitor or dashboard was configured here):
 
-**This repository contains the server application, configuration templates, and empty database schemas. The populated database is separate.** We plan to publish a downloadable catalog on Kaggle once redistribution permissions are confirmed. A download link will be added here when it is available.
+1. After an approved deployment, verify `https://meta.genotv.net/healthz` and `https://direct.genotv.net/healthz` return 200 over TLS.
+2. Choose the monitoring provider and recipient, then configure a 5-minute HTTPS check with a bounded timeout and failure threshold for both hosts.
+3. Send a test alert and verify recovery notification delivery to the intended recipient.
+4. Review request and 429/5xx rates from Caddy and local metrics before changing per-route rate limits; record the measured window and rollback values.
+5. Keep `ADMIN_DASHBOARD_ENABLED=false` in production until the HTTPS-only Caddy reverse proxy route, origin, auth credentials, CAPTCHA secret, and login/session checks are verified.
 
-This product uses the TMDB API but is not endorsed or certified by TMDB. See the [TMDB attribution guidelines](https://www.themoviedb.org/about/logos-attribution).
+## Admin authentication and monitoring dashboard
 
-## Contributors
+Admin UI and API routes are absent unless `ADMIN_DASHBOARD_ENABLED=true` and PostgreSQL, `ADMIN_USERNAME`, an Argon2id PHC `ADMIN_PASSWORD_HASH`, a 32-byte hex `ADMIN_CAPTCHA_HMAC_SECRET`, and an HTTPS `ADMIN_ORIGIN` are configured. Generate the password hash with `genometa hash-password`; the command reads from the terminal without echoing the password. When enabled, the service embeds the dark-mode UI (`GET /admin` and `/admin/assets/*`), exposes `GET /admin/api/captcha`, `POST /admin/api/login`, session management routes (`/admin/api/session`, `/admin/api/sessions*`, `/admin/api/logout`), protected metrics/history/usage/diagnostics endpoints, and a 1-second SSE stream (`/admin/api/stream`). Login checks the per-IP limit, exact Origin, signed ALTCHA challenge and replay cache before constant-time username comparison and Argon2id verification. Sessions store only a SHA-256 token hash in PostgreSQL and use Secure, HttpOnly, SameSite=Strict `__Host-` cookies with 12-hour idle and 24-hour absolute expiry.
 
-- **Project maintainer** — [madhatterA](https://github.com/madhatterA)
-- **AI assistants** — Claude, Gemini, Codex, DeepSeek, GLM, and Kimi
+Production Caddy TLS host configuration for the admin route remains an operator deployment step; keep `ADMIN_DASHBOARD_ENABLED=false` until the HTTPS reverse proxy has been configured and verified.
 
-## فارسی
+## Data and attribution
 
-<div dir="rtl">
+This repository contains server code and database schemas only. No copyrighted movie metadata, ratings datasets, or images are included. Tests use synthetic records and local HTTP fakes.
 
-<p>گنو تیوی سرور، با نام <strong>GenoMeta</strong>، سرویس اطلاعات فیلم و سریال گنو تیوی است که می‌توانید روی سرور خودتان اجرا کنید. این سرویس اطلاعات و امتیازهای <a href="https://www.themoviedb.org/">TMDB</a>، <a href="https://www.omdbapi.com/">OMDb</a> و <a href="https://data.imdb.com/non-commercial-datasets/">IMDb</a> را در یک فهرست یکپارچه جمع می‌کند. گنو تیوی برای مرور، جست‌وجو و نمایش جزئیات فیلم و سریال از این سرویس استفاده می‌کند.</p>
+This product uses the TMDB API but is not endorsed or certified by TMDB. See the [TMDB logo and attribution guidance](https://www.themoviedb.org/about/logos-attribution).
 
-<h3>چرا روی سرور خودتان اجرا کنید؟</h3>
+## Architecture
 
-<p>می‌توانید یک نسخه از سرویس اطلاعات عناوین را در منطقه یا روی سرویس میزبانی دلخواهتان راه‌اندازی کنید. اگر داده‌ها از قبل وارد شده باشند و دستگاه هنوز به سرور محلی دسترسی داشته باشد، هنگام قطع یا اختلال اینترنت بین‌المللی می‌توانید همچنان عناوین را مرور و جست‌وجو کنید. پخش ویدیو به دسترسی به سرویس پخش هم نیاز دارد.</p>
+- PostgreSQL stores the response cache, hit counts, quota ledger, deferred enrichment queue, and the separately imported title/rating catalog.
+- TMDB requests use a singleflight cache-miss path, a foreground rate lane, and a slower background refresh lane. Stored not-found responses expire after 24 hours.
+- OMDb enrichment is best effort. PostgreSQL atomically reserves daily live and backfill quotas, keeps a 50-call safety buffer, and allows late-night backfill to borrow unused live capacity while preserving a 100-call live floor.
+- Deferred OMDb misses are retried by the existing 10-minute worker. TMDB artwork is streamed through the image route; this service does not keep poster files.
 
-<p>سرویس‌های پخش هم می‌توانند نسخهٔ خودشان را با یک فهرست کامل که اجازهٔ استفاده از آن را دارند راه‌اندازی کنند. PostgreSQL فهرست را نگه می‌دارد و GenoMeta با روش رتبه‌بندی خودش نتایج را مرتب می‌کند. <a href="https://www.meilisearch.com/docs/capabilities/full_text_search/relevancy/typo_tolerance_settings">Meilisearch</a> جست‌وجوی سریع عناوین و افرادِ نمایه‌شده را فراهم می‌کند و غلط‌های تایپی را هم در نظر می‌گیرد. جست‌وجوی گسترده‌تر در فهرست از طریق PostgreSQL انجام می‌شود.</p>
+The catalog schema and its bulk import are intentionally not included. A full service instance needs an operator-provided catalog and credentials. Do not add production exports, provider responses, or images to this repository.
 
-<h3>سیاست محتوا و استفادهٔ قانونی</h3>
+## Contributor quickstart
 
-<p>گنو تیوی برنامه‌ای برای جست‌وجو و پخش از طریق ارائه‌دهندگان ایرانی محتوا است. هر ارائه‌دهنده فهرست آثار، میزبانی و شرایط دسترسی خودش را مدیریت می‌کند. نمایش یک عنوان در نتایج جست‌وجو مجوز تماشا، دانلود یا انتشار آن نیست. فقط از منابعی استفاده کنید که اجازهٔ دسترسی به آن‌ها را دارید.</p>
+The test suite uses synthetic PostgreSQL records and local fake HTTP servers. It does not call TMDB or OMDb and does not need API keys. Go 1.26 and PostgreSQL 16 or 17 server binaries (`initdb`, `pg_ctl`) are required by the Go integration tests, and Python 3 with Node.js is required for the probe and embedded dashboard JS unit tests.
 
-<p><strong>گنو تیوی و GenoMeta فیلم‌ها، قسمت‌های سریال و جریان‌های ویدیویی متعلق به ارائه‌دهندگان دیگر را میزبانی نمی‌کنند و هرگز این کار را نخواهند کرد.</strong> برای درخواست حذف تحت DMCA دربارهٔ ویدیویی که شخص ثالث میزبانی می‌کند، مستقیماً با ارائه‌دهندهٔ میزبان تماس بگیرید. اگر نگرانی شما مربوط به محتوای همین مخزن یا یکی از نتایج جست‌وجوی گنو تیوی است، با گردانندگان گنو تیوی تماس بگیرید.</p>
+```sh
+go test ./...
+go vet ./...
+go build -o /dev/null .
+python3 -m unittest discover -v -s . -p 'test_*.py'
+```
 
-<p>توضیحات فیلم‌ها و سریال‌ها و سایر فرادادهٔ عناوین از طریق سرویس GenoMeta ارائه می‌شوند که جداگانه میزبانی می‌شود. پایگاه دادهٔ فراداده شامل داده‌های TMDB و دیگر منابع ذکرشده است و نسخهٔ حاوی داده جدا از مخازن کد منبع نگهداری می‌شود.</p>
+The tests start throwaway local PostgreSQL instances. They do not use `DATABASE_URL` or the production catalog.
 
-<h3>ساخت و اجرا</h3>
+## Local service configuration
 
-<p>سرور را با Go نسخهٔ ۱٫۲۶ بسازید.</p>
+Copy `.env.example` to `.env` and supply your own TMDB and OMDb credentials before running a service instance. Keep `SEED=off` unless you deliberately opt into population. Search can be disabled by leaving `MEILI_URL` unset; if enabled, configure a loopback Meilisearch address and a search-only key. Never use the Meilisearch master key as the application search key.
 
-<pre dir="ltr"><code>go build -o genometa .</code></pre>
+```sh
+set -a
+. ./.env
+set +a
+go run .
+```
 
-<p>PostgreSQL را راه‌اندازی کنید و داده‌هایی را که اجازهٔ استفاده از آن‌ها را دارید وارد کنید. <a href="docs/SCHEMA.md">ساختار پایگاه داده و ترتیب مهاجرت‌ها</a> مراحل را توضیح می‌دهد. برای جست‌وجوی نمایه‌شده، Meilisearch را تنظیم کنید. اگر دریافت اطلاعات زنده از TMDB یا OMDb را فعال می‌کنید، از اطلاعات دسترسی خودتان استفاده کنید. پس از راه‌اندازی، آدرس سرور را در بخش <bdi>Title API</bdi> تنظیمات گنو تیوی وارد کنید.</p>
+The service expects an operator-provided catalog before search and ratings routes can serve full results. The included migrations create only GenoMeta's operational tables; they do not create or populate the imported catalog.
 
-<h3>وضعیت انتشار پایگاه داده</h3>
+## Clean-room export
 
-<p><strong>این مخزن شامل برنامهٔ سرور، نمونه‌های پیکربندی و ساختار خالی پایگاه داده است. پایگاه دادهٔ پرشده جداگانه منتشر می‌شود.</strong> برنامه داریم پس از تأیید مجوزهای بازنشر، نسخهٔ قابل دانلود را در Kaggle منتشر کنیم. پس از انتشار، پیوند دانلود همین‌جا قرار می‌گیرد.</p>
+Do not copy this working tree's Git history or production operations files into a public repository. The local export helper copies an explicit source allowlist, checks file types and sizes, runs Gitleaks and TruffleHog without echoing scanner output, checks for common machine fingerprints, and initializes a fresh local Git repository without a remote.
 
-<p>این محصول از API سرویس TMDB استفاده می‌کند و TMDB آن را تأیید یا گواهی نکرده است. <a href="https://www.themoviedb.org/about/logos-attribution">راهنمای ذکر منبع TMDB</a> را ببینید.</p>
+The export helper intentionally refuses to run until an owner-approved `LICENSE` file exists, `OSS_LICENSE` matches it, and all three local audit tools (`gitleaks`, `trufflehog`, and `rg`) are installed. After the license decision and audit setup:
 
-</div>
+Run `OSS_LICENSE=<owner-approved-SPDX-identifier> ./scripts/oss_export.sh /tmp/genometa-clean-export` only after the owner has chosen the license and added the corresponding `LICENSE` file.
+
+This only creates a local staging repository. Fingerprint checks for owner-held credential prefixes, repository identity, GitHub security settings, and publication approval remain manual gates. No remote is configured by the helper.

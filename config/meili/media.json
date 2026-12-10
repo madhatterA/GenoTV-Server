@@ -4,6 +4,7 @@
     "id", "tmdb_id", "imdb_id", "media_type", "title", "original_title",
     "release_year", "genres", "original_language", "poster_path",
     "director_names", "imdb_rating", "rt_score", "meta_score",
+    "tmdb_rating", "tmdb_votes", "tmdb_popularity",
     "consensus_quality_score", "search_rank_score"
   ],
   "filterableAttributes": [
@@ -25,7 +26,8 @@
   ],
   "sortableAttributes": [
     "search_rank_score", "consensus_quality_score", "release_year",
-    "imdb_rating", "rt_score", "meta_score"
+    "imdb_rating", "rt_score", "meta_score",
+    "tmdb_rating", "tmdb_votes", "tmdb_popularity"
   ],
   "rankingRules": [
     "words", "typo", "proximity", "attributeRank", "sort",

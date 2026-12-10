@@ -176,7 +176,14 @@ WHERE EXCLUDED.fetched_at>catalog.tmdb_authoritative_records.fetched_at`, scope.
 	result.ChangedFields = fields
 	result.Changed = changed || identityChanged
 	projectionChanged := false
-	if result.Changed || len(identityFields) > 0 {
+	popularityObserved := false
+	for _, f := range fields {
+		if f == "popularity" {
+			popularityObserved = true
+			break
+		}
+	}
+	if result.Changed || len(identityFields) > 0 || popularityObserved {
 		projectionChanged, err = syncTMDBTitleProjection(ctx, tx, scope.EntityKind, scope.TMDBID)
 		if err != nil {
 			return result, err
@@ -269,7 +276,7 @@ func applyTMDBAuthorityIdentities(ctx context.Context, tx pgx.Tx, scope tmdbAuth
 			invalid := false
 			if string(raw) != "null" {
 				var id int
-				if json.Unmarshal(raw, &id) != nil || id <= 0 {
+				if json.Unmarshal(raw, &id) != nil || id <= 0 || id > math.MaxInt32 {
 					invalid = true
 				} else {
 					value = id
@@ -298,7 +305,9 @@ func applyTMDBAuthorityIdentities(ctx context.Context, tx pgx.Tx, scope tmdbAuth
 		var prior any
 		// An explicit provider null is retained in the observation, but it does
 		// not erase an established external identifier.
-		if c.value == nil {
+		if c.invalid {
+			disposition = "conflict"
+		} else if c.value == nil {
 			disposition = "preserved_empty"
 		}
 		if c.field == "imdb_id" {
@@ -310,18 +319,23 @@ func applyTMDBAuthorityIdentities(ctx context.Context, tx pgx.Tx, scope tmdbAuth
 			if oldID.Valid {
 				prior = oldID.String
 			}
-			if c.value == nil {
-				// Preserve canonical ID and its derived associations.
-			} else if c.invalid {
+			if c.invalid {
 				disposition = "conflict"
+			} else if c.value == nil {
+				// Preserve canonical ID and its derived associations.
 			} else if c.value != nil {
 				candidate := c.value.(string)
-				var rejected bool
-				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog.reviewed_identity_rejections WHERE kind=$1 AND tmdb_id=$2 AND rejected_imdb_id=$3)`, scope.EntityKind, scope.TMDBID, candidate).Scan(&rejected); err != nil {
-					return changed, fields, conflict, ownersToSync, err
-				}
-				if rejected {
+				if oldID.Valid && oldID.String != candidate && ((verified.Valid && verified.Bool) || (oldSource.Valid && oldSource.String == "manual")) {
 					disposition = "conflict"
+				}
+				var rejected bool
+				if disposition == "applied" {
+					if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog.reviewed_identity_rejections WHERE kind=$1 AND tmdb_id=$2 AND rejected_imdb_id=$3)`, scope.EntityKind, scope.TMDBID, candidate).Scan(&rejected); err != nil {
+						return changed, fields, conflict, ownersToSync, err
+					}
+					if rejected {
+						disposition = "conflict"
+					}
 				}
 				var incompatible bool
 				if disposition == "applied" {
@@ -384,7 +398,16 @@ func applyTMDBAuthorityIdentities(ctx context.Context, tx pgx.Tx, scope tmdbAuth
 				verifiedValue := false
 				if c.value != nil {
 					nextID = c.value
-					source = "tmdb_api"
+					if oldID.Valid && oldID.String == stringValue(c.value) {
+						if oldSource.Valid && oldSource.String != "" {
+							source = oldSource.String
+						} else {
+							source = "tmdb_api"
+						}
+						verifiedValue = verified.Valid && verified.Bool
+					} else {
+						source = "tmdb_api"
+					}
 				}
 				tag, err := tx.Exec(ctx, `UPDATE catalog.titles SET imdb_id=$3,imdb_id_source=$4,imdb_verified=$5 WHERE kind=$1 AND tmdb_id=$2 AND (imdb_id IS DISTINCT FROM $3 OR imdb_id_source IS DISTINCT FROM $4 OR imdb_verified IS DISTINCT FROM $5)`, scope.EntityKind, scope.TMDBID, nextID, source, verifiedValue)
 				if err != nil {
@@ -413,10 +436,10 @@ func applyTMDBAuthorityIdentities(ctx context.Context, tx pgx.Tx, scope tmdbAuth
 			if old.Valid {
 				prior = old.Int32
 			}
-			if c.value == nil {
-				// Preserve canonical ID.
-			} else if c.invalid {
+			if c.invalid {
 				disposition = "conflict"
+			} else if c.value == nil {
+				// Preserve canonical ID.
 			} else if c.value != nil {
 				var owned bool
 				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog.titles WHERE kind='tv' AND tvdb_id=$1 AND NOT(kind=$2 AND tmdb_id=$3))`, c.value, scope.EntityKind, scope.TMDBID).Scan(&owned); err != nil {
@@ -477,7 +500,215 @@ func syncTMDBTitleProjection(ctx context.Context, tx pgx.Tx, kind string, id int
 	if err := tx.QueryRow(ctx, `SELECT to_regclass('public.media_search_catalog') IS NOT NULL AND to_regclass('catalog.ratings') IS NOT NULL AND to_regclass('catalog.alt_titles') IS NOT NULL`).Scan(&ready); err != nil || !ready {
 		return false, err
 	}
-	tag, err := tx.Exec(ctx, `UPDATE public.media_search_catalog m SET imdb_id=t.imdb_id,imdb_rating=r.imdb_rating,imdb_votes=COALESCE(r.imdb_votes,0),alt_titles=COALESCE(a.titles,'{}'),tmdb_rating=t.tmdb_rating,tmdb_votes=COALESCE(t.tmdb_votes,0),tmdb_popularity=COALESCE(t.popularity,0),updated_at=GREATEST(clock_timestamp(),m.updated_at+interval '1 microsecond') FROM catalog.titles t LEFT JOIN catalog.ratings r ON r.imdb_id=t.imdb_id LEFT JOIN LATERAL(SELECT array_agg(title ORDER BY ordering) titles FROM catalog.alt_titles WHERE imdb_id=t.imdb_id) a ON TRUE WHERE t.kind=$1 AND t.tmdb_id=$2 AND m.media_type=t.kind AND m.tmdb_id=t.tmdb_id AND (m.imdb_id IS DISTINCT FROM t.imdb_id OR m.imdb_rating IS DISTINCT FROM r.imdb_rating OR m.imdb_votes IS DISTINCT FROM COALESCE(r.imdb_votes,0) OR m.alt_titles IS DISTINCT FROM COALESCE(a.titles,'{}') OR m.tmdb_rating IS DISTINCT FROM t.tmdb_rating OR m.tmdb_votes IS DISTINCT FROM COALESCE(t.tmdb_votes,0) OR m.tmdb_popularity IS DISTINCT FROM COALESCE(t.popularity,0))`, kind, id)
+	var fullCols int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='media_search_catalog' AND column_name IN ('title_norm','search_tsv','former_titles')`).Scan(&fullCols); err != nil {
+		return false, err
+	}
+	var hasPopObserved bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='media_search_catalog' AND column_name='tmdb_popularity_observed_at')`).Scan(&hasPopObserved); err != nil {
+		return false, err
+	}
+	if fullCols < 3 {
+		var hasTitle bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='media_search_catalog' AND column_name='title')`).Scan(&hasTitle); err != nil {
+			return false, err
+		}
+		popObservedSet := ""
+		popObservedCmp := ""
+		if hasPopObserved {
+			popObservedSet = ",tmdb_popularity_observed_at=CASE WHEN t.popularity IS NOT NULL THEN t.tmdb_api_fetched_at ELSE NULL END"
+			popObservedCmp = " OR m.tmdb_popularity_observed_at IS DISTINCT FROM CASE WHEN t.popularity IS NOT NULL THEN t.tmdb_api_fetched_at ELSE NULL END"
+		}
+		if hasTitle {
+			tag, err := tx.Exec(ctx, `UPDATE public.media_search_catalog m SET title=COALESCE(NULLIF(t.title,''),NULLIF(t.original_title,''),m.title),imdb_id=t.imdb_id,imdb_rating=r.imdb_rating,imdb_votes=COALESCE(r.imdb_votes,0),alt_titles=COALESCE(a.titles,'{}'),tmdb_rating=t.tmdb_rating,tmdb_votes=COALESCE(t.tmdb_votes,0),tmdb_popularity=COALESCE(t.popularity,0)`+popObservedSet+`,updated_at=GREATEST(clock_timestamp(),m.updated_at+interval '1 microsecond') FROM catalog.titles t LEFT JOIN catalog.ratings r ON r.imdb_id=t.imdb_id LEFT JOIN LATERAL(SELECT array_agg(title ORDER BY ordering) titles FROM catalog.alt_titles WHERE imdb_id=t.imdb_id) a ON TRUE WHERE t.kind=$1 AND t.tmdb_id=$2 AND m.media_type=t.kind AND m.tmdb_id=t.tmdb_id AND (m.title IS DISTINCT FROM COALESCE(NULLIF(t.title,''),NULLIF(t.original_title,''),m.title) OR m.imdb_id IS DISTINCT FROM t.imdb_id OR m.imdb_rating IS DISTINCT FROM r.imdb_rating OR m.imdb_votes IS DISTINCT FROM COALESCE(r.imdb_votes,0) OR m.alt_titles IS DISTINCT FROM COALESCE(a.titles,'{}') OR m.tmdb_rating IS DISTINCT FROM t.tmdb_rating OR m.tmdb_votes IS DISTINCT FROM COALESCE(t.tmdb_votes,0) OR m.tmdb_popularity IS DISTINCT FROM COALESCE(t.popularity,0)`+popObservedCmp+`)`, kind, id)
+			return tag.RowsAffected() > 0, err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE public.media_search_catalog m SET imdb_id=t.imdb_id,imdb_rating=r.imdb_rating,imdb_votes=COALESCE(r.imdb_votes,0),alt_titles=COALESCE(a.titles,'{}'),tmdb_rating=t.tmdb_rating,tmdb_votes=COALESCE(t.tmdb_votes,0),tmdb_popularity=COALESCE(t.popularity,0)`+popObservedSet+`,updated_at=GREATEST(clock_timestamp(),m.updated_at+interval '1 microsecond') FROM catalog.titles t LEFT JOIN catalog.ratings r ON r.imdb_id=t.imdb_id LEFT JOIN LATERAL(SELECT array_agg(title ORDER BY ordering) titles FROM catalog.alt_titles WHERE imdb_id=t.imdb_id) a ON TRUE WHERE t.kind=$1 AND t.tmdb_id=$2 AND m.media_type=t.kind AND m.tmdb_id=t.tmdb_id AND (m.imdb_id IS DISTINCT FROM t.imdb_id OR m.imdb_rating IS DISTINCT FROM r.imdb_rating OR m.imdb_votes IS DISTINCT FROM COALESCE(r.imdb_votes,0) OR m.alt_titles IS DISTINCT FROM COALESCE(a.titles,'{}') OR m.tmdb_rating IS DISTINCT FROM t.tmdb_rating OR m.tmdb_votes IS DISTINCT FROM COALESCE(t.tmdb_votes,0) OR m.tmdb_popularity IS DISTINCT FROM COALESCE(t.popularity,0)`+popObservedCmp+`)`, kind, id)
+		return tag.RowsAffected() > 0, err
+	}
+	var hasImageLinks bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('catalog.image_links') IS NOT NULL`).Scan(&hasImageLinks); err != nil {
+		return false, err
+	}
+	var hasRatingsRT, hasRatingsMeta bool
+	if err := tx.QueryRow(ctx, `SELECT
+		EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='catalog' AND table_name='ratings' AND column_name='rt')
+		AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='media_search_catalog' AND column_name='rt_score'),
+		EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='catalog' AND table_name='ratings' AND column_name='metacritic')
+		AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='media_search_catalog' AND column_name='meta_score')`).Scan(&hasRatingsRT, &hasRatingsMeta); err != nil {
+		return false, err
+	}
+	rtSelectExpr := `NULL::smallint AS next_rt_score`
+	rtSet := ``
+	rtCmp := ``
+	if hasRatingsRT {
+		rtSelectExpr = `CASE WHEN r.rt ~ '^[[:space:]]*[0-9]{1,3}[[:space:]]*(%|/100)?[[:space:]]*$' AND substring(r.rt FROM '^[[:space:]]*([0-9]{1,3})[[:space:]]*(?:%|/100)?[[:space:]]*$')::integer BETWEEN 0 AND 100 THEN substring(r.rt FROM '^[[:space:]]*([0-9]{1,3})[[:space:]]*(?:%|/100)?[[:space:]]*$')::smallint ELSE NULL::smallint END AS next_rt_score`
+		rtSet = "\n    rt_score = r.next_rt_score,"
+		rtCmp = "\n    m.rt_score IS DISTINCT FROM r.next_rt_score OR"
+	}
+	metaSelectExpr := `NULL::smallint AS next_meta_score`
+	metaSet := ``
+	metaCmp := ``
+	if hasRatingsMeta {
+		metaSelectExpr = `CASE WHEN r.metacritic ~ '^[[:space:]]*[0-9]{1,3}[[:space:]]*(%|/100)?[[:space:]]*$' AND substring(r.metacritic FROM '^[[:space:]]*([0-9]{1,3})[[:space:]]*(?:%|/100)?[[:space:]]*$')::integer BETWEEN 0 AND 100 THEN substring(r.metacritic FROM '^[[:space:]]*([0-9]{1,3})[[:space:]]*(?:%|/100)?[[:space:]]*$')::smallint ELSE NULL::smallint END AS next_meta_score`
+		metaSet = "\n    meta_score = r.next_meta_score,"
+		metaCmp = "\n    m.meta_score IS DISTINCT FROM r.next_meta_score OR"
+	}
+	posterJoin := `LEFT JOIN LATERAL (SELECT NULL::text AS poster_path) p ON TRUE`
+	if hasImageLinks {
+		posterJoin = `LEFT JOIN LATERAL (SELECT i.path AS poster_path FROM catalog.image_links i WHERE i.kind=t.kind AND i.tmdb_id=t.tmdb_id AND i.role='poster' AND i.path<>'' ORDER BY (i.source='tmdb') DESC, i.rank, i.source LIMIT 1) p ON TRUE`
+	}
+	query := `
+WITH src AS (
+  SELECT t.kind,
+         t.tmdb_id,
+         t.imdb_id,
+         COALESCE(NULLIF(t.title, ''), NULLIF(t.original_title, ''), t.kind || ' ' || t.tmdb_id) AS next_title,
+         t.original_title AS next_original_title,
+         COALESCE(t.genres, '{}'::text[]) AS next_genres,
+         t.original_language AS next_original_language,
+         COALESCE(t.directors, '{}'::text[]) AS next_directors,
+         COALESCE(t.cast_names, '{}'::text[]) AS next_cast,
+         EXTRACT(YEAR FROM t.release_date)::smallint AS next_release_year_from_date,
+         t.year::smallint AS next_year_fallback,
+         t.release_date AS next_release_date,
+         COALESCE(a.titles, '{}'::text[]) AS next_alt_titles,
+         r.imdb_rating AS next_imdb_rating,
+         COALESCE(r.imdb_votes, 0) AS next_imdb_votes,
+         ` + rtSelectExpr + `,
+         ` + metaSelectExpr + `,
+         t.tmdb_rating AS next_tmdb_rating,
+         COALESCE(t.tmdb_votes, 0) AS next_tmdb_votes,
+         GREATEST(COALESCE(t.popularity, 0), 0) AS next_popularity,
+         CASE WHEN t.popularity IS NOT NULL THEN t.tmdb_api_fetched_at ELSE NULL END AS next_popularity_observed_at,
+         p.poster_path AS next_poster_path
+  FROM catalog.titles t
+  LEFT JOIN catalog.ratings r ON r.imdb_id = t.imdb_id
+  LEFT JOIN LATERAL (
+    SELECT array_agg(dedup.title ORDER BY dedup.ordering, dedup.title) AS titles
+    FROM (
+      SELECT DISTINCT ON (lower(btrim(x.title))) x.title, x.ordering
+      FROM catalog.alt_titles x
+      WHERE x.imdb_id = t.imdb_id AND x.title IS NOT NULL AND btrim(x.title) <> ''
+      ORDER BY lower(btrim(x.title)), x.ordering, x.title
+    ) dedup
+  ) a ON TRUE
+  ` + posterJoin + `
+  WHERE t.kind = $1 AND t.tmdb_id = $2
+),
+computed AS (
+  SELECT m.media_uid,
+         s.*,
+         COALESCE(s.next_release_year_from_date, s.next_year_fallback, m.release_year) AS resolved_year,
+         COALESCE(s.next_poster_path, m.poster_path) AS resolved_poster,
+         (
+           SELECT COALESCE(array_agg(ft ORDER BY lower(btrim(ft))), '{}'::text[])
+           FROM (
+             SELECT DISTINCT ON (lower(btrim(val))) val AS ft
+             FROM unnest(
+               COALESCE(m.former_titles, '{}'::text[])
+               || CASE WHEN m.title IS NOT NULL AND btrim(m.title) <> ''
+                         AND lower(btrim(m.title)) <> lower(btrim(s.next_title))
+                         AND lower(btrim(m.title)) <> lower(btrim(COALESCE(s.next_original_title, '')))
+                       THEN ARRAY[m.title] ELSE '{}'::text[] END
+               || CASE WHEN m.original_title IS NOT NULL AND btrim(m.original_title) <> ''
+                         AND lower(btrim(m.original_title)) <> lower(btrim(s.next_title))
+                         AND lower(btrim(m.original_title)) <> lower(btrim(COALESCE(s.next_original_title, '')))
+                       THEN ARRAY[m.original_title] ELSE '{}'::text[] END
+             ) AS val
+             WHERE val IS NOT NULL AND btrim(val) <> ''
+               AND lower(btrim(val)) <> lower(btrim(s.next_title))
+               AND lower(btrim(val)) <> lower(btrim(COALESCE(s.next_original_title, '')))
+             ORDER BY lower(btrim(val))
+           ) fdedup
+         ) AS resolved_former_titles
+  FROM public.media_search_catalog m
+  JOIN src s ON m.media_type = s.kind AND m.tmdb_id = s.tmdb_id
+),
+ranked AS (
+  SELECT c.*,
+         lower(public.immutable_unaccent(c.next_title)) AS next_title_norm,
+         lower(public.immutable_unaccent(COALESCE(c.next_original_title, ''))) AS next_original_title_norm,
+         lower(public.immutable_unaccent(c.next_title || ' ' || COALESCE(c.next_original_title, ''))) AS next_trgm_title_text,
+         (
+           setweight(to_tsvector('simple', public.immutable_unaccent(COALESCE(c.next_title, ''))), 'A') ||
+           setweight(to_tsvector('simple', public.immutable_unaccent(COALESCE(c.next_original_title, ''))), 'A') ||
+           setweight(to_tsvector('simple', public.immutable_unaccent(array_to_string(c.next_alt_titles || c.resolved_former_titles, ' '))), 'B') ||
+           setweight(to_tsvector('simple', public.immutable_unaccent(array_to_string(c.next_directors || c.next_cast, ' '))), 'C')
+         ) AS next_search_tsv,
+         LEAST(100.0, GREATEST(0.0, 12.0 * (
+           0.60 * log(10, GREATEST(c.next_imdb_votes, 0)::numeric + 1) +
+           0.25 * log(10, GREATEST(c.next_popularity, 0)::numeric + 1) +
+           0.15 * log(10, GREATEST(c.next_tmdb_votes, 0)::numeric + 1) +
+           CASE
+             WHEN c.next_release_date BETWEEN CURRENT_DATE - 90 AND CURRENT_DATE + 180 THEN 1.0
+             WHEN c.next_release_date >= CURRENT_DATE - 365 AND c.next_release_date < CURRENT_DATE - 90 THEN 0.4
+             ELSE 0.0
+           END
+         ) * CASE WHEN COALESCE(c.next_poster_path, (SELECT pm.poster_path FROM public.media_search_catalog pm WHERE pm.media_uid = c.media_uid)) IS NULL
+                   OR c.resolved_year IS NULL
+                  THEN 0.5 ELSE 1.0 END))::real AS next_rank_score
+  FROM computed c
+)
+UPDATE public.media_search_catalog m
+SET imdb_id = r.imdb_id,
+    title = r.next_title,
+    original_title = r.next_original_title,
+    genres = r.next_genres,
+    original_language = r.next_original_language,
+    director_names = r.next_directors,
+    top_cast_names = r.next_cast,
+    release_year = r.resolved_year,
+    poster_path = r.resolved_poster,
+    imdb_rating = r.next_imdb_rating,
+    imdb_votes = r.next_imdb_votes,` + rtSet + metaSet + `
+    alt_titles = r.next_alt_titles,
+    former_titles = r.resolved_former_titles,
+    tmdb_rating = r.next_tmdb_rating,
+    tmdb_votes = r.next_tmdb_votes,
+    tmdb_popularity = r.next_popularity,` + func() string {
+		if hasPopObserved {
+			return "\n    tmdb_popularity_observed_at = r.next_popularity_observed_at,"
+		}
+		return ""
+	}() + `
+    title_norm = r.next_title_norm,
+    original_title_norm = r.next_original_title_norm,
+    trgm_title_text = r.next_trgm_title_text,
+    search_tsv = r.next_search_tsv,
+    search_rank_score = r.next_rank_score,
+    updated_at = GREATEST(clock_timestamp(), m.updated_at + interval '1 microsecond')
+FROM ranked r
+WHERE m.media_uid = r.media_uid
+  AND (
+    m.imdb_id IS DISTINCT FROM r.imdb_id OR
+    m.title IS DISTINCT FROM r.next_title OR
+    m.original_title IS DISTINCT FROM r.next_original_title OR
+    m.genres IS DISTINCT FROM r.next_genres OR
+    m.original_language IS DISTINCT FROM r.next_original_language OR
+    m.director_names IS DISTINCT FROM r.next_directors OR
+    m.top_cast_names IS DISTINCT FROM r.next_cast OR
+    m.release_year IS DISTINCT FROM r.resolved_year OR
+    m.poster_path IS DISTINCT FROM r.resolved_poster OR
+    m.imdb_rating IS DISTINCT FROM r.next_imdb_rating OR
+    m.imdb_votes IS DISTINCT FROM r.next_imdb_votes OR` + rtCmp + metaCmp + `
+    m.alt_titles IS DISTINCT FROM r.next_alt_titles OR
+    m.former_titles IS DISTINCT FROM r.resolved_former_titles OR
+    m.tmdb_rating IS DISTINCT FROM r.next_tmdb_rating OR
+    m.tmdb_votes IS DISTINCT FROM r.next_tmdb_votes OR
+    m.tmdb_popularity IS DISTINCT FROM r.next_popularity OR` + func() string {
+		if hasPopObserved {
+			return "\n    m.tmdb_popularity_observed_at IS DISTINCT FROM r.next_popularity_observed_at OR"
+		}
+		return ""
+	}() + `
+    m.title_norm IS DISTINCT FROM r.next_title_norm OR
+    m.original_title_norm IS DISTINCT FROM r.next_original_title_norm OR
+    m.trgm_title_text IS DISTINCT FROM r.next_trgm_title_text OR
+    m.search_tsv IS DISTINCT FROM r.next_search_tsv OR
+    m.search_rank_score IS DISTINCT FROM r.next_rank_score
+  )`
+	tag, err := tx.Exec(ctx, query, kind, id)
 	return tag.RowsAffected() > 0, err
 }
 
@@ -614,14 +845,31 @@ func applyTMDBAuthorityTitleFields(ctx context.Context, tx pgx.Tx, scope tmdbAut
 		cols = append(cols, fmt.Sprintf("%s=$%d", spec.column, len(args)+1))
 		args = append(args, value)
 		canonicalFields = append(canonicalFields, spec.column)
+		if spec.column == "release_date" {
+			if dateStr, ok := value.(string); ok && dateStr != "" {
+				if parsedDate, parseErr := time.Parse("2006-01-02", dateStr); parseErr == nil {
+					cols = append(cols, fmt.Sprintf("year=$%d", len(args)+1))
+					args = append(args, parsedDate.Year())
+					canonicalFields = append(canonicalFields, "year")
+				}
+			}
+		}
 	}
 	canonicalChanged := false
 	if len(canonicalFields) > 0 {
-		cols = append(cols, fmt.Sprintf("tmdb_api_fetched_at=GREATEST(COALESCE(tmdb_api_fetched_at,'-infinity'::timestamptz),$%d)", len(args)+1))
+		fetchedPos := len(args) + 1
+		cols = append(cols, fmt.Sprintf("tmdb_api_fetched_at=GREATEST(COALESCE(tmdb_api_fetched_at,'-infinity'::timestamptz),$%d)", fetchedPos))
 		args = append(args, fetchedAt)
 		where := make([]string, len(canonicalFields))
+		hasPopularityField := false
 		for i, field := range canonicalFields {
 			where[i] = field + " IS DISTINCT FROM $" + fmt.Sprint(i+3)
+			if field == "popularity" {
+				hasPopularityField = true
+			}
+		}
+		if hasPopularityField {
+			where = append(where, fmt.Sprintf("COALESCE(tmdb_api_fetched_at,'-infinity'::timestamptz) < $%d", fetchedPos))
 		}
 		sql := `UPDATE catalog.titles SET ` + strings.Join(cols, ",") + ` WHERE kind=$1 AND tmdb_id=$2 AND (` + strings.Join(where, " OR ") + `)`
 		tag, err := tx.Exec(ctx, sql, args...)

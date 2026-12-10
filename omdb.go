@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -42,15 +43,18 @@ const (
 var reImdbID = regexp.MustCompile(`^tt\d{7,9}$`)
 
 type omdbState struct {
-	key         string // empty = RT top-up disabled, scores still answered
-	base        string // tests point this at an httptest server
-	dailyLimit  int
-	backfillCap int
-	now         func() time.Time
-	http        *http.Client
-	pool        *pgxpool.Pool
-	log         *slog.Logger
-	sf          singleflight.Group
+	key              string // empty = RT top-up disabled, scores still answered
+	base             string // tests point this at an httptest server
+	dailyLimit       int
+	backfillCap      int
+	now              func() time.Time
+	http             *http.Client
+	pool             *pgxpool.Pool
+	log              *slog.Logger
+	sf               singleflight.Group
+	totalCalls       atomic.Int64
+	totalErrs        atomic.Int64
+	totalRateLimited atomic.Int64
 }
 
 func newOmdbState(key string, pool *pgxpool.Pool, log *slog.Logger) *omdbState {
@@ -376,24 +380,29 @@ func (o *omdbState) fetchRTComplete(id, bucket string) bool {
 		if err != nil {
 			return false, nil
 		}
+		o.totalCalls.Add(1)
 		res, err := o.http.Do(req)
 		if err != nil {
+			o.totalErrs.Add(1)
 			o.log.Warn("omdb fetch failed", "id", id, "err", scrub(err.Error()))
 			return false, nil
 		}
 		defer res.Body.Close()
 		body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 		if err != nil {
+			o.totalErrs.Add(1)
 			o.log.Warn("omdb read failed", "id", id, "err", err)
 			return false, nil
 		}
 		switch {
 		case res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusTooManyRequests:
+			o.totalRateLimited.Add(1)
 			if err := o.tripCircuit(context.Background(), o.now()); err != nil {
 				o.log.Error("omdb circuit update failed", "err", err)
 			}
 			o.log.Warn("omdb refused; stopping for today", "status", res.StatusCode)
 		case res.StatusCode != http.StatusOK:
+			o.totalErrs.Add(1)
 			o.log.Warn("omdb unexpected status", "id", id, "status", res.StatusCode)
 			return false, nil
 		default:
@@ -406,9 +415,11 @@ func (o *omdbState) fetchRTComplete(id, bucket string) bool {
 				} `json:"Ratings"`
 			}
 			if err := json.Unmarshal(body, &j); err != nil {
+				o.totalErrs.Add(1)
 				return false, nil
 			}
 			if strings.Contains(strings.ToLower(j.Error), "request limit reached") {
+				o.totalRateLimited.Add(1)
 				if err := o.tripCircuit(context.Background(), o.now()); err != nil {
 					o.log.Error("omdb circuit update failed", "err", err)
 				}
@@ -447,6 +458,9 @@ func (o *omdbState) fetchRTComplete(id, bucket string) bool {
 			if err != nil {
 				o.log.Error("omdb store failed", "id", id, "err", err)
 				return false, nil
+			}
+			if err := syncMediaSearchRatingsForIMDbID(context.Background(), o.pool, id); err != nil {
+				o.log.Error("omdb search projection sync failed", "id", id, "err", err)
 			}
 			return true, nil
 		}
@@ -581,4 +595,52 @@ func splitComma(s string) []string {
 		}
 	}
 	return append(out, s[start:])
+}
+
+func syncMediaSearchRatingsForIMDbID(ctx context.Context, pool *pgxpool.Pool, imdbID string) error {
+	if pool == nil || imdbID == "" {
+		return nil
+	}
+	var ready bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('public.media_search_catalog') IS NOT NULL
+		AND to_regclass('catalog.ratings') IS NOT NULL
+		AND (SELECT count(*) FROM information_schema.columns
+		     WHERE table_schema='public' AND table_name='media_search_catalog'
+		       AND column_name IN ('imdb_id','imdb_rating','imdb_votes','rt_score','meta_score','updated_at')) = 6
+		AND (SELECT count(*) FROM information_schema.columns
+		     WHERE table_schema='catalog' AND table_name='ratings'
+		       AND column_name IN ('imdb_id','imdb_rating','imdb_votes','rt','metacritic')) = 5`).Scan(&ready); err != nil || !ready {
+		return err
+	}
+	_, err := pool.Exec(ctx, `
+WITH src AS (
+  SELECT r.imdb_id,
+         r.imdb_rating AS next_imdb_rating,
+         GREATEST(COALESCE(r.imdb_votes, 0), 0) AS next_imdb_votes,
+         CASE WHEN r.rt ~ '^[[:space:]]*[0-9]{1,3}[[:space:]]*(%|/100)?[[:space:]]*$'
+              AND substring(r.rt FROM '^[[:space:]]*([0-9]{1,3})[[:space:]]*(?:%|/100)?[[:space:]]*$')::integer BETWEEN 0 AND 100
+              THEN substring(r.rt FROM '^[[:space:]]*([0-9]{1,3})[[:space:]]*(?:%|/100)?[[:space:]]*$')::smallint
+              ELSE NULL::smallint END AS next_rt_score,
+         CASE WHEN r.metacritic ~ '^[[:space:]]*[0-9]{1,3}[[:space:]]*(%|/100)?[[:space:]]*$'
+              AND substring(r.metacritic FROM '^[[:space:]]*([0-9]{1,3})[[:space:]]*(?:%|/100)?[[:space:]]*$')::integer BETWEEN 0 AND 100
+              THEN substring(r.metacritic FROM '^[[:space:]]*([0-9]{1,3})[[:space:]]*(?:%|/100)?[[:space:]]*$')::smallint
+              ELSE NULL::smallint END AS next_meta_score
+  FROM catalog.ratings r
+  WHERE r.imdb_id = $1
+)
+UPDATE public.media_search_catalog m
+SET imdb_rating = s.next_imdb_rating,
+    imdb_votes = s.next_imdb_votes,
+    rt_score = s.next_rt_score,
+    meta_score = s.next_meta_score,
+    updated_at = GREATEST(clock_timestamp(), m.updated_at + interval '1 microsecond')
+FROM src s
+WHERE m.imdb_id = s.imdb_id
+  AND (
+    m.imdb_rating IS DISTINCT FROM s.next_imdb_rating OR
+    m.imdb_votes IS DISTINCT FROM s.next_imdb_votes OR
+    m.rt_score IS DISTINCT FROM s.next_rt_score OR
+    m.meta_score IS DISTINCT FROM s.next_meta_score
+  )`, imdbID)
+	return err
 }

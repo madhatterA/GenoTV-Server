@@ -11,6 +11,8 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_msc_orig_prefix
   ON public.media_search_catalog(original_title_norm text_pattern_ops);
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_msc_tsv_gin
   ON public.media_search_catalog USING GIN(search_tsv);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_msc_alias_norms_gin
+  ON public.media_search_catalog USING GIN(public.media_search_alias_norms(alt_titles, former_titles));
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_msc_trgm_gin
   ON public.media_search_catalog USING GIN(trgm_title_text gin_trgm_ops);
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_msc_genres_gin

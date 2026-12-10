@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +35,9 @@ func findPostgresBin(t *testing.T) string {
 		if _, err := os.Stat(filepath.Join(dir, "initdb")); err == nil {
 			return dir
 		}
+	}
+	if p, err := exec.LookPath("initdb"); err == nil {
+		return filepath.Dir(p)
 	}
 	t.Fatal("initdb not found; set PG_BIN to a PostgreSQL bin directory")
 	return ""
@@ -76,7 +81,9 @@ func startTempPG(t *testing.T) *pgxpool.Pool {
 		t.Fatalf("pg_ctl start: %v\n%s\n--- pg.log:\n%s", err, out, logBytes)
 	}
 	t.Cleanup(func() {
-		exec.Command(filepath.Join(bin, "pg_ctl"), "-D", data, "-m", "immediate", "stop").Run()
+		if err := exec.Command(filepath.Join(bin, "pg_ctl"), "-D", data, "-m", "fast", "stop").Run(); err != nil {
+			_ = exec.Command(filepath.Join(bin, "pg_ctl"), "-D", data, "-m", "immediate", "stop").Run()
+		}
 	})
 
 	dbURL := fmt.Sprintf("postgres://postgres@/postgres?host=%s&port=%d", sock, port)
@@ -111,9 +118,21 @@ func TestMigrate(t *testing.T) {
 	if err := migrate(ctx, pool); err != nil {
 		t.Fatalf("second migrate must be a no-op: %v", err)
 	}
+	names, err := fs.Glob(migrationsFS, "migrations/*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantVersion := 0
+	for _, name := range names {
+		if m := migrationVersion.FindStringSubmatch(name); m != nil {
+			if mv, _ := strconv.Atoi(m[1]); mv > wantVersion {
+				wantVersion = mv
+			}
+		}
+	}
 	var v int
-	if err := pool.QueryRow(ctx, `SELECT max(version) FROM schema_version`).Scan(&v); err != nil || v != 6 {
-		t.Fatalf("schema_version: %v (v=%d)", err, v)
+	if err := pool.QueryRow(ctx, `SELECT max(version) FROM schema_version`).Scan(&v); err != nil || wantVersion < 7 || v != wantVersion {
+		t.Fatalf("schema_version: %v (v=%d want=%d)", err, v, wantVersion)
 	}
 	var n int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM responses`).Scan(&n); err != nil {
@@ -244,5 +263,35 @@ func TestPrune(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM daily_hits`).Scan(&hits); err != nil || hits != 2 {
 		// search/a (today) + search/hits20d (20 days old, under the 90-day rule)
 		t.Fatalf("daily_hits after prune: %v %d", err, hits)
+	}
+}
+
+func TestOpenDBPoolHeadroomAboveSearchAndDiscoverConcurrency(t *testing.T) {
+	pool := startTempPG(t)
+	minWant := int32(defaultColdDBConcurrency*2 + 4)
+	if got := pool.Config().MaxConns; got < minWant {
+		t.Fatalf("pool MaxConns = %d, want >= %d (2x cold concurrency %d + headroom)", got, minWant, defaultColdDBConcurrency)
+	}
+	// Hold 6 search-like + 6 discover-like connections concurrently and verify Ping does not block.
+	const held = defaultColdDBConcurrency * 2
+	conns := make([]*pgxpool.Conn, 0, held)
+	defer func() {
+		for _, c := range conns {
+			c.Release()
+		}
+	}()
+	acquireCtx, cancelAcquire := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelAcquire()
+	for i := 0; i < held; i++ {
+		c, err := pool.Acquire(acquireCtx)
+		if err != nil {
+			t.Fatalf("failed to acquire slot %d/%d: %v", i+1, held, err)
+		}
+		conns = append(conns, c)
+	}
+	pingCtx, cancelPing := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancelPing()
+	if err := pool.Ping(pingCtx); err != nil {
+		t.Fatalf("pool.Ping failed while %d search/discover slots held: %v", held, err)
 	}
 }

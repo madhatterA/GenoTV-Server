@@ -36,10 +36,17 @@ type tmdbClient struct {
 	user                *rate.Limiter // live fairness
 	bg                  *rate.Limiter // background fairness
 	userUse             atomic.Int64  // user fetches started this second
+	activeUser          atomic.Int64  // live foreground callers currently waiting
+	lastUserNano        atomic.Int64
 	cooldownUntil       atomic.Int64
 	consecutive429      atomic.Int64
 	pruneAttempts       atomic.Int64
 	calls, errs, four29 atomic.Int64 // the 7.9 summary counters
+	totalCalls          atomic.Int64
+	totalErrs           atomic.Int64
+	totalFour29         atomic.Int64
+	totalLiveCalls      atomic.Int64
+	totalBgCalls        atomic.Int64
 	authBlocked         atomic.Bool
 	log                 *slog.Logger
 	sf                  singleflight.Group
@@ -52,7 +59,7 @@ func newTmdbClient(token, base string, log *slog.Logger, pools ...*pgxpool.Pool)
 		base:   base,
 		shared: rate.NewLimiter(20, 1),
 		user:   rate.NewLimiter(30, 10),
-		bg:     rate.NewLimiter(4, 4),
+		bg:     rate.NewLimiter(10, 1),
 		log:    log,
 	}
 	if len(pools) > 0 {
@@ -64,7 +71,35 @@ func newTmdbClient(token, base string, log *slog.Logger, pools ...*pgxpool.Pool)
 // tickUserUse resets the per-second user-fetch counter; main ticks it every second.
 func (c *tmdbClient) tickUserUse() { c.userUse.Store(0) }
 
+func (c *tmdbClient) shouldYieldBackground() bool {
+	if c.activeUser.Load() > 0 || c.userUse.Load() > 0 {
+		return true
+	}
+	last := c.lastUserNano.Load()
+	return last > 0 && time.Since(time.Unix(0, last)) < 150*time.Millisecond
+}
+
+func sleepContext(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	}
+}
+
 func (c *tmdbClient) wait(ctx context.Context, background bool) error {
+	if !background {
+		c.activeUser.Add(1)
+		c.lastUserNano.Store(time.Now().UnixNano())
+		c.userUse.Add(1)
+		defer func() {
+			c.lastUserNano.Store(time.Now().UnixNano())
+			c.activeUser.Add(-1)
+		}()
+	}
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -94,41 +129,47 @@ func (c *tmdbClient) wait(ctx context.Context, background bool) error {
 			return fmt.Errorf("TMDB authentication blocked: status 401")
 		}
 		if delay := time.Until(time.Unix(0, c.cooldownUntil.Load())); delay > 0 {
-			timer := time.NewTimer(delay)
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
+			if err := sleepContext(ctx, delay); err != nil {
+				return err
 			}
 		}
 		if background {
-			// 7.7: background jobs wait whenever user fetches used > 50%
-			// of the per-second budget (15 of 30) in the last second.
+			// 7.7: background jobs yield while foreground fetches are active or recent,
+			// and wait longer whenever user fetches used > 50% of the per-second budget.
 			if c.userUse.Load() > 15 {
-				select {
-				case <-time.After(200 * time.Millisecond):
-					continue
-				case <-ctx.Done():
-					return ctx.Err()
+				if err := sleepContext(ctx, 200*time.Millisecond); err != nil {
+					return err
 				}
+				continue
 			}
-			if c.userUse.Load() > 0 {
-				select {
-				case <-time.After(25 * time.Millisecond):
-					continue
-				case <-ctx.Done():
-					return ctx.Err()
+			if c.shouldYieldBackground() {
+				if err := sleepContext(ctx, 25*time.Millisecond); err != nil {
+					return err
 				}
+				continue
+			}
+			if err := c.bg.Wait(ctx); err != nil {
+				return err
+			}
+			if c.shouldYieldBackground() {
+				if err := sleepContext(ctx, 25*time.Millisecond); err != nil {
+					return err
+				}
+				continue
 			}
 		} else {
-			c.userUse.Add(1)
 			if err := c.user.Wait(ctx); err != nil {
 				return err
 			}
 		}
 		if err := c.shared.Wait(ctx); err != nil {
 			return err
+		}
+		if background && c.shouldYieldBackground() {
+			if err := sleepContext(ctx, 25*time.Millisecond); err != nil {
+				return err
+			}
+			continue
 		}
 		if time.Now().UnixNano() >= c.cooldownUntil.Load() {
 			if err := c.reserveSharedAttempt(ctx); err != nil {
@@ -317,6 +358,12 @@ func (c *tmdbClient) fetchOne(ctx context.Context, key, path string, q url.Value
 		ask.Set("api_key", c.token)
 	}
 	c.calls.Add(1)
+	c.totalCalls.Add(1)
+	if background {
+		c.totalBgCalls.Add(1)
+	} else {
+		c.totalLiveCalls.Add(1)
+	}
 	u := c.base + "/" + path
 	if enc := ask.Encode(); enc != "" {
 		u += "?" + enc
@@ -331,6 +378,7 @@ func (c *tmdbClient) fetchOne(ctx context.Context, key, path string, q url.Value
 	res, err := c.http.Do(req)
 	if err != nil {
 		c.errs.Add(1)
+		c.totalErrs.Add(1)
 		return nil, fmt.Errorf("%w: %s", errUpstream, scrub(err.Error()))
 	}
 	defer res.Body.Close()
@@ -338,10 +386,12 @@ func (c *tmdbClient) fetchOne(ctx context.Context, key, path string, q url.Value
 	body, err := io.ReadAll(io.LimitReader(res.Body, maxTMDBBody+1))
 	if err != nil {
 		c.errs.Add(1)
+		c.totalErrs.Add(1)
 		return nil, fmt.Errorf("%w: %s", errUpstream, scrub(err.Error()))
 	}
 	if len(body) > maxTMDBBody {
 		c.errs.Add(1)
+		c.totalErrs.Add(1)
 		return nil, fmt.Errorf("%w: response body exceeds limit", errUpstream)
 	}
 	switch {
@@ -357,6 +407,7 @@ func (c *tmdbClient) fetchOne(ctx context.Context, key, path string, q url.Value
 		return &fetched{status: 404, body: gz, etag: hex.EncodeToString(sum[:]), kind: kind}, nil
 	case res.StatusCode == http.StatusTooManyRequests:
 		c.four29.Add(1)
+		c.totalFour29.Add(1)
 		failures := c.consecutive429.Add(1)
 		delay := retryAfterDelay(res.Header.Get("Retry-After"), failures, time.Now())
 		c.coolDown(ctx, delay)
@@ -484,7 +535,7 @@ func keyToRequest(key string) (string, url.Values, error) {
 // full row: drop the top-level keys not asked for, re-zip, re-hash. A request
 // for the full shape serves the stored bytes as they are.
 func serveVariant(gz []byte, asked map[string]bool) (body []byte, etag string) {
-	if len(asked) == 3 && asked["external_ids"] && asked["credits"] && asked["keywords"] {
+	if len(asked) == 4 && asked["external_ids"] && asked["credits"] && asked["keywords"] && asked["images"] {
 		raw := sha256.Sum256(gz)
 		return gz, hex.EncodeToString(raw[:])
 	}
@@ -511,9 +562,20 @@ func serveVariant(gz []byte, asked map[string]bool) (body []byte, etag string) {
 func extrasAsked(q url.Values) map[string]bool {
 	m := map[string]bool{}
 	for _, k := range strings.Split(q.Get("append_to_response"), ",") {
-		m[k] = true
+		if k != "" {
+			m[k] = true
+		}
 	}
 	return m
+}
+
+func cachedBodyHasKey(gz []byte, key string) bool {
+	body := decodeBody(gunzipBytes(gz))
+	if body == nil {
+		return false
+	}
+	_, ok := body[key]
+	return ok
 }
 
 func gzipBytes(b []byte) []byte {

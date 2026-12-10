@@ -94,23 +94,40 @@ SELECT m.media_uid AS id,
        m.search_rank_score,
        m.in_hot_index,
        m.meili_synced_at,
-       m.updated_at
+       m.updated_at,
+       m.tmdb_votes,
+       m.tmdb_popularity
 FROM public.media_search_catalog m
 LEFT JOIN LATERAL (
-  SELECT array_agg(x.title ORDER BY
-           CASE WHEN x.is_original THEN 0 WHEN lower(x.language) = 'en' THEN 1
-                WHEN lower(x.language) = 'fa' THEN 2 ELSE 3 END,
-           x.ordering, x.title) AS alt_titles
+  SELECT array_agg(x.title ORDER BY x.prio, x.ordering, x.title) AS alt_titles
   FROM (
-    SELECT DISTINCT ON (lower(btrim(a.title))) a.title, a.language, a.is_original, a.ordering
-    FROM catalog.alt_titles a
-    WHERE a.imdb_id = m.imdb_id
-      AND a.title IS NOT NULL AND btrim(a.title) <> ''
-      AND (a.is_original IS TRUE OR lower(a.language) IN ('en','fa'))
-    ORDER BY lower(btrim(a.title)),
-             CASE WHEN a.is_original THEN 0 WHEN lower(a.language) = 'en' THEN 1 ELSE 2 END,
+    SELECT DISTINCT ON (lower(btrim(src.title)))
+           btrim(src.title) AS title,
+           src.prio,
+           src.ordering
+    FROM (
+      SELECT f.title, 0 AS prio, f.ord AS ordering
+      FROM unnest(COALESCE(m.former_titles, '{}'::text[])) WITH ORDINALITY AS f(title, ord)
+      UNION ALL
+      SELECT a.title,
+             CASE WHEN a.is_original IS TRUE THEN 1
+                  WHEN a.types = 'working' THEN 2
+                  WHEN lower(COALESCE(a.language, '')) IN ('en', 'fa') THEN 3
+                  WHEN upper(COALESCE(a.region, '')) IN ('US', 'GB', 'CA', 'AU', 'IE', 'NZ', 'IR') THEN 4
+                  WHEN a.types = 'imdbDisplay' THEN 5
+                  ELSE 6 END AS prio,
              a.ordering
-    LIMIT 5
+      FROM catalog.alt_titles a
+      WHERE m.imdb_id IS NOT NULL AND a.imdb_id = m.imdb_id
+      UNION ALL
+      SELECT ma.title, 7 AS prio, ma.ord AS ordering
+      FROM unnest(COALESCE(m.alt_titles, '{}'::text[])) WITH ORDINALITY AS ma(title, ord)
+    ) src
+    WHERE src.title IS NOT NULL
+      AND btrim(src.title) <> ''
+      AND lower(btrim(src.title)) <> lower(btrim(m.title))
+    ORDER BY lower(btrim(src.title)), src.prio, src.ordering, btrim(src.title)
+    LIMIT 25
   ) x
 ) a ON true
 WHERE m.in_hot_index OR m.meili_synced_at IS NOT NULL;

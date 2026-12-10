@@ -25,9 +25,14 @@ AS $$
 DECLARE v_rows integer;
 BEGIN
   UPDATE public.media_search_catalog
-  SET meili_synced_at = p_expected_updated_at,
+  SET meili_synced_at = CASE WHEN in_hot_index THEN p_expected_updated_at ELSE NULL END,
       promotion_pending = CASE WHEN in_hot_index THEN FALSE ELSE promotion_pending END
-  WHERE media_uid = p_media_uid AND updated_at = p_expected_updated_at;
+  WHERE media_uid = p_media_uid
+    AND updated_at = p_expected_updated_at
+    AND (
+      (in_hot_index AND (meili_synced_at IS NULL OR meili_synced_at < p_expected_updated_at))
+      OR (NOT in_hot_index AND meili_synced_at IS NOT NULL AND meili_synced_at < p_expected_updated_at)
+    );
   GET DIAGNOSTICS v_rows = ROW_COUNT;
   RETURN v_rows = 1;
 END;
@@ -43,8 +48,13 @@ AS $$
 DECLARE v_rows integer;
 BEGIN
   UPDATE public.people_search_catalog
-  SET meili_synced_at = p_expected_updated_at
-  WHERE id = p_person_id AND updated_at = p_expected_updated_at;
+  SET meili_synced_at = CASE WHEN in_hot_index THEN p_expected_updated_at ELSE NULL END
+  WHERE id = p_person_id
+    AND updated_at = p_expected_updated_at
+    AND (
+      (in_hot_index AND (meili_synced_at IS NULL OR meili_synced_at < p_expected_updated_at))
+      OR (NOT in_hot_index AND meili_synced_at IS NOT NULL AND meili_synced_at < p_expected_updated_at)
+    );
   GET DIAGNOSTICS v_rows = ROW_COUNT;
   RETURN v_rows = 1;
 END;

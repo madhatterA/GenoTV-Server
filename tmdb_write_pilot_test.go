@@ -36,7 +36,7 @@ func TestTMDBWritePilotUsesSharedWriterAndJournalsSavedPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls != 1 || call.Disposition != "written" || call.ArtworkPathCount != 1 || !containsString(call.FieldsPopulated, "vote_average") || !containsString(call.FieldsReplaced, "title") {
+	if calls != 1 || call.Disposition != "written" || call.ArtworkPathCount != 1 || !pilotContainsString(call.FieldsPopulated, "vote_average") || !pilotContainsString(call.FieldsReplaced, "title") {
 		t.Fatalf("call=%+v requests=%d", call, calls)
 	}
 	var saved map[string][]string
@@ -56,7 +56,7 @@ func TestTMDBWritePilotUsesSharedWriterAndJournalsSavedPaths(t *testing.T) {
 	}
 }
 
-func containsString(values []string, want string) bool {
+func pilotContainsString(values []string, want string) bool {
 	for _, value := range values {
 		if value == want {
 			return true

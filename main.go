@@ -29,6 +29,7 @@ type server struct {
 	stats           stats
 	monitor         *monitorMetrics
 	admin           *adminAuth
+	meili           *MeiliHTTPClient
 	preload         []string
 	ratingsURL      string
 	limits          *clientLimits
@@ -40,9 +41,14 @@ func newMux(s *server) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /favicon.ico", serveFavicon)
 	mux.HandleFunc("GET /3/{path...}", s.tmdbHandler)
-	meili, err := newMeiliHTTPClientFromEnv()
-	if err != nil && s.log != nil {
-		s.log.Warn("meilisearch disabled", "err", err)
+	meili := s.meili
+	if meili == nil {
+		var err error
+		meili, err = newMeiliHTTPClientFromEnv()
+		if err != nil && s.log != nil {
+			s.log.Warn("meilisearch disabled", "err", err)
+		}
+		s.meili = meili
 	}
 	var cold ColdSearchRepository
 	var discoverArchive DiscoverArchive
@@ -54,7 +60,11 @@ func newMux(s *server) *http.ServeMux {
 	mux.Handle("GET /api/catalogue/discover/{kind}", NewCatalogueDiscoverHandler(discover))
 	mux.HandleFunc("GET /api/catalogue/{path...}", s.catalogueHandler)
 	mux.HandleFunc("GET /api/catalogue/omdb/{$}", s.catalogueRatingsHandler)
-	mux.Handle("GET /api/search", NewSearchHandlerWithLogger(meili, cold, newColdSearchRateGate(), s.searchLifecycle, s.log))
+	searchH := NewSearchHandlerWithLogger(meili, cold, newColdSearchRateGate(), s.searchLifecycle, s.log)
+	if sh, ok := searchH.(*searchHandler); ok && s.monitor != nil {
+		sh.onOutcome = s.monitor.recordSearch
+	}
+	mux.Handle("GET /api/search", searchH)
 	if s.searchLifecycle != nil {
 		mux.HandleFunc("POST /api/search/click", s.searchLifecycle.handleClick)
 	}
@@ -250,6 +260,20 @@ func (s *server) serveCatalogue(w http.ResponseWriter, r *http.Request, database
 			return
 		}
 		s.stats.fetched.Add(1)
+	case !databaseOnly && res != nil && res.status == http.StatusOK && isTitlePath(path) && extrasAsked(q)["images"] && !cachedBodyHasKey(res.body, "images"):
+		if !s.limits.allow(clientIP(r), true) {
+			s.stats.limited.Add(1)
+			s.limits.markLimited(clientIP(r))
+			rejectLimit(w)
+			return
+		}
+		res, err = s.fetchSingleForce(ctx, key, path, q, kind, false)
+		if err != nil {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "upstream unavailable", http.StatusBadGateway)
+			return
+		}
+		s.stats.fetched.Add(1)
 	case res != nil && res.fresh.After(now):
 		s.stats.servedFresh.Add(1)
 	case res != nil:
@@ -426,6 +450,11 @@ func main() {
 		ratingsURL: "https://datasets.imdbws.com/title.ratings.tsv.gz",
 	}
 	s.hits = newHitMap()
+	if meili, meiliErr := newMeiliHTTPClientFromEnv(); meiliErr != nil {
+		log.Warn("meilisearch disabled", "err", meiliErr)
+	} else {
+		s.meili = meili
+	}
 	if strings.EqualFold(getenv("ADMIN_DASHBOARD_ENABLED", "false"), "true") {
 		s.admin, err = newAdminAuthFromEnv(pool, log)
 		if err != nil {
@@ -434,6 +463,16 @@ func main() {
 	}
 	if monitorMetricsEnabled() {
 		s.monitor = newMonitorMetrics(pool, log)
+		s.monitor.persist = true
+	} else if s.admin != nil {
+		s.monitor = newMonitorMetrics(pool, log)
+		s.monitor.persist = false
+	}
+	if s.monitor != nil {
+		s.monitor.attachSources(s.tmdb, s.omdb, s.meili)
+		if s.admin != nil {
+			s.admin.monitor = s.monitor
+		}
 		go s.monitor.run(ctx)
 	}
 	s.searchLifecycle, err = newSearchLifecycle(pool, log)
