@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -138,10 +137,9 @@ func storeTMDBAuthoritativeResponse(ctx context.Context, tx pgx.Tx, scope tmdbAu
 	}
 	sum := sha256.Sum256(body)
 	result.ResponseHash = hex.EncodeToString(sum[:])
-	var before []byte
 	var priorAt time.Time
 	var priorHash string
-	err = tx.QueryRow(ctx, `SELECT response,fetched_at,response_sha256 FROM catalog.tmdb_authoritative_records WHERE entity_kind=$1 AND tmdb_id=$2 AND season_number=$3 AND episode_number=$4 AND endpoint=$5 AND locale=$6 AND scope_key=$7 FOR UPDATE`, scope.EntityKind, scope.TMDBID, normalizedSeason(scope), normalizedEpisode(scope), scope.Endpoint, scope.Locale, scope.ScopeKey).Scan(&before, &priorAt, &priorHash)
+	err = tx.QueryRow(ctx, `SELECT fetched_at,response_sha256 FROM catalog.tmdb_authoritative_records WHERE entity_kind=$1 AND tmdb_id=$2 AND season_number=$3 AND episode_number=$4 AND endpoint=$5 AND locale=$6 AND scope_key=$7 FOR UPDATE`, scope.EntityKind, scope.TMDBID, normalizedSeason(scope), normalizedEpisode(scope), scope.Endpoint, scope.Locale, scope.ScopeKey).Scan(&priorAt, &priorHash)
 	if err != nil && err != pgx.ErrNoRows {
 		return result, err
 	}
@@ -175,7 +173,6 @@ WHERE EXCLUDED.fetched_at>catalog.tmdb_authoritative_records.fetched_at`, scope.
 	}
 	result.ChangedFields = fields
 	result.Changed = changed || identityChanged
-	projectionChanged := false
 	popularityObserved := false
 	for _, f := range fields {
 		if f == "popularity" {
@@ -184,8 +181,7 @@ WHERE EXCLUDED.fetched_at>catalog.tmdb_authoritative_records.fetched_at`, scope.
 		}
 	}
 	if result.Changed || len(identityFields) > 0 || popularityObserved {
-		projectionChanged, err = syncTMDBTitleProjection(ctx, tx, scope.EntityKind, scope.TMDBID)
-		if err != nil {
+		if _, err = syncTMDBTitleProjection(ctx, tx, scope.EntityKind, scope.TMDBID); err != nil {
 			return result, err
 		}
 	}
@@ -206,16 +202,7 @@ WHERE EXCLUDED.fetched_at>catalog.tmdb_authoritative_records.fetched_at`, scope.
 		result.ArtworkRows = rows
 		result.ArtworkChanged = artChanged
 	}
-	outcome := "unchanged"
-	if result.IdentityConflict {
-		outcome = "identity_conflict"
-	} else if changed || identityChanged || result.ArtworkChanged || projectionChanged {
-		outcome = "changed"
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO catalog.tmdb_authoritative_observations(entity_kind,tmdb_id,season_number,episode_number,endpoint,locale,scope_key,fetched_at,response_sha256,outcome,changed_fields,before_document,after_document)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb)
-ON CONFLICT(entity_kind,tmdb_id,season_number,episode_number,endpoint,locale,scope_key,response_sha256) DO NOTHING`, scope.EntityKind, scope.TMDBID, normalizedSeason(scope), normalizedEpisode(scope), scope.Endpoint, scope.Locale, scope.ScopeKey, fetchedAt, result.ResponseHash, outcome, fields, nullableJSON(before), string(body))
-	return result, err
+	return result, nil
 }
 
 type tmdbTitleOwner struct {
@@ -756,12 +743,15 @@ func applyTMDBAuthorityTitleFields(ctx context.Context, tx pgx.Tx, scope tmdbAut
 	if (scope.EntityKind != "movie" && scope.EntityKind != "tv") || scope.Endpoint != "movie" && scope.Endpoint != "tv" || scope.Locale != "en-US" {
 		return false, nil, nil
 	}
-	var exists int
-	if err := tx.QueryRow(ctx, `SELECT 1 FROM catalog.titles WHERE kind=$1 AND tmdb_id=$2 FOR UPDATE`, scope.EntityKind, scope.TMDBID).Scan(&exists); err != nil {
+	var priorFetchedAt pgtype.Timestamptz
+	if err := tx.QueryRow(ctx, `SELECT tmdb_api_fetched_at FROM catalog.titles WHERE kind=$1 AND tmdb_id=$2 FOR UPDATE`, scope.EntityKind, scope.TMDBID).Scan(&priorFetchedAt); err != nil {
 		if err == pgx.ErrNoRows {
 			return false, nil, fmt.Errorf("TMDB title canonical row missing")
 		}
 		return false, nil, err
+	}
+	if priorFetchedAt.Valid && priorFetchedAt.Time.After(fetchedAt) {
+		return false, nil, nil
 	}
 	keys := make(map[string]json.RawMessage, len(root))
 	for k, v := range root {
@@ -806,26 +796,6 @@ func applyTMDBAuthorityTitleFields(ctx context.Context, tx pgx.Tx, scope tmdbAut
 	if len(values) == 0 {
 		return false, nil, nil
 	}
-	// Canonical field freshness is independent per field. Locale-specific records remain durable but do not touch shared display columns.
-	rows, err := tx.Query(ctx, `SELECT field_name,observed_at FROM catalog.tmdb_authoritative_field_state WHERE entity_kind=$1 AND tmdb_id=$2 AND locale=$3 AND scope_key='' FOR UPDATE`, scope.EntityKind, scope.TMDBID, scope.Locale)
-	if err != nil {
-		return false, nil, err
-	}
-	state := map[string]time.Time{}
-	for rows.Next() {
-		var name string
-		var at time.Time
-		if err := rows.Scan(&name, &at); err != nil {
-			rows.Close()
-			return false, nil, err
-		}
-		state[name] = at
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return false, nil, err
-	}
 	cols := []string{}
 	args := []any{scope.EntityKind, scope.TMDBID}
 	fields := []string{}
@@ -833,9 +803,6 @@ func applyTMDBAuthorityTitleFields(ctx context.Context, tx pgx.Tx, scope tmdbAut
 	for _, spec := range tmdbScalarSpecs {
 		value, ok := values[spec.column]
 		if !ok {
-			continue
-		}
-		if old, ok := state[spec.column]; ok && !fetchedAt.After(old) {
 			continue
 		}
 		fields = append(fields, spec.column)
@@ -877,15 +844,6 @@ func applyTMDBAuthorityTitleFields(ctx context.Context, tx pgx.Tx, scope tmdbAut
 			return false, nil, err
 		}
 		canonicalChanged = tag.RowsAffected() > 0
-	}
-	for _, field := range fields {
-		jv := jsonValues[field]
-		if jv == "" {
-			jv = "null"
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO catalog.tmdb_authoritative_field_state(entity_kind,tmdb_id,field_name,locale,scope_key,observed_at,response_sha256,value) VALUES($1,$2,$3,$4,'',$5,$6,$7::jsonb) ON CONFLICT(entity_kind,tmdb_id,field_name,locale,scope_key) DO UPDATE SET observed_at=EXCLUDED.observed_at,response_sha256=EXCLUDED.response_sha256,value=EXCLUDED.value WHERE EXCLUDED.observed_at>catalog.tmdb_authoritative_field_state.observed_at`, scope.EntityKind, scope.TMDBID, field, scope.Locale, fetchedAt, responseHash, jv); err != nil {
-			return false, nil, err
-		}
 	}
 	sort.Strings(fields)
 	return canonicalChanged, fields, nil
@@ -998,58 +956,97 @@ func tmdbArtworkSource(scope tmdbAuthorityScope, suffix string) string {
 }
 
 func extractTMDBArtworkGroups(scope tmdbAuthorityScope, root map[string]json.RawMessage) ([]tmdbArtworkGroup, error) {
+	type artworkKey struct {
+		entity  string
+		id      int64
+		season  int
+		episode int
+		role    string
+	}
 	groups := []tmdbArtworkGroup{}
-	add := func(entity string, id int64, sn, en int, role, source string, arr []json.RawMessage, preferredFirst bool) error {
-		g := tmdbArtworkGroup{EntityKind: entity, TMDBID: id, SeasonNumber: sn, EpisodeNumber: en, Role: role, SourceScope: source}
-		for i, raw := range arr {
-			var item map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &item); err != nil {
-				return err
-			}
-			var path string
-			if err := json.Unmarshal(item["file_path"], &path); err != nil || !validTMDBArtworkPath(path) {
-				return fmt.Errorf("invalid TMDB artwork path")
-			}
-			p := tmdbArtworkPath{EntityKind: entity, TMDBID: id, SeasonNumber: sn, EpisodeNumber: en, Role: role, Path: path, SourceScope: source, Preferred: preferredFirst && i == 0}
-			_ = json.Unmarshal(item["iso_639_1"], &p.Language)
-			_ = json.Unmarshal(item["width"], &p.Width)
-			_ = json.Unmarshal(item["height"], &p.Height)
-			_ = json.Unmarshal(item["aspect_ratio"], &p.AspectRatio)
-			_ = json.Unmarshal(item["vote_average"], &p.VoteAverage)
-			_ = json.Unmarshal(item["vote_count"], &p.VoteCount)
-			if dot := strings.LastIndex(path, "."); dot >= 0 {
-				p.FileType = strings.ToLower(path[dot+1:])
-			}
-			g.Paths = append(g.Paths, p)
+	index := map[artworkKey]int{}
+	addPreferred := func(entity string, id int64, sn, en int, role, path string) error {
+		if path == "" {
+			return nil
 		}
-		groups = append(groups, g)
+		if !validTMDBArtworkPath(path) {
+			return fmt.Errorf("invalid TMDB artwork path")
+		}
+		fileType := ""
+		if dot := strings.LastIndex(path, "."); dot >= 0 {
+			fileType = strings.ToLower(path[dot+1:])
+		}
+		k := artworkKey{entity: entity, id: id, season: sn, episode: en, role: role}
+		if _, exists := index[k]; exists {
+			return nil
+		}
+		index[k] = len(groups)
+		groups = append(groups, tmdbArtworkGroup{
+			EntityKind:    entity,
+			TMDBID:        id,
+			SeasonNumber:  sn,
+			EpisodeNumber: en,
+			Role:          role,
+			SourceScope:   "",
+			Paths: []tmdbArtworkPath{{
+				EntityKind:    entity,
+				TMDBID:        id,
+				SeasonNumber:  sn,
+				EpisodeNumber: en,
+				Role:          role,
+				Path:          path,
+				Language:      "",
+				FileType:      fileType,
+				SourceScope:   "",
+				Preferred:     true,
+			}},
+		})
 		return nil
 	}
-	addRoot := func(key, role, entity string, id int64, sn, en int, src string) error {
+	addRoot := func(key, role, entity string, id int64, sn, en int) error {
 		raw, ok := root[key]
+		if !ok || string(raw) == "null" {
+			return nil
+		}
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid TMDB artwork path")
+		}
+		if v == "" {
+			return nil
+		}
+		return addPreferred(entity, id, sn, en, role, v)
+	}
+	// Validate images section if present; skip non-preferred gallery arrays because
+	// catalog.tmdb_authoritative_records.response->'images' already serves them.
+	// If a root preferred path is absent, fall back to the first gallery entry.
+	addFirstImageFallback := func(images map[string]json.RawMessage, arrKey, role, entity string, id int64, sn, en int) error {
+		raw, ok := images[arrKey]
 		if !ok {
 			return nil
 		}
-		var path *string
-		if string(raw) != "null" {
-			var v string
-			if err := json.Unmarshal(raw, &v); err != nil || !validTMDBArtworkPath(v) {
-				return fmt.Errorf("invalid TMDB artwork path")
-			}
-			path = &v
-		}
 		var arr []json.RawMessage
-		if path != nil {
-			b, _ := json.Marshal(map[string]string{"file_path": *path})
-			arr = append(arr, b)
+		if err := json.Unmarshal(raw, &arr); err != nil {
+			return fmt.Errorf("invalid artwork set")
 		}
-		return add(entity, id, sn, en, role, src, arr, true)
+		if len(arr) == 0 {
+			return nil
+		}
+		var item map[string]json.RawMessage
+		if err := json.Unmarshal(arr[0], &item); err != nil {
+			return err
+		}
+		var path string
+		if err := json.Unmarshal(item["file_path"], &path); err != nil || !validTMDBArtworkPath(path) {
+			return fmt.Errorf("invalid TMDB artwork path")
+		}
+		return addPreferred(entity, id, sn, en, role, path)
 	}
 	if scope.EntityKind == "movie" || scope.EntityKind == "tv" {
-		if err := addRoot("poster_path", "poster", scope.EntityKind, scope.TMDBID, -1, -1, scope.Endpoint+"|"+scope.Locale+"|"+scope.ScopeKey+"|root"); err != nil {
+		if err := addRoot("poster_path", "poster", scope.EntityKind, scope.TMDBID, -1, -1); err != nil {
 			return nil, err
 		}
-		if err := addRoot("backdrop_path", "backdrop", scope.EntityKind, scope.TMDBID, -1, -1, scope.Endpoint+"|"+scope.Locale+"|"+scope.ScopeKey+"|root"); err != nil {
+		if err := addRoot("backdrop_path", "backdrop", scope.EntityKind, scope.TMDBID, -1, -1); err != nil {
 			return nil, err
 		}
 		if v, ok := root["images"]; ok {
@@ -1057,27 +1054,19 @@ func extractTMDBArtworkGroups(scope tmdbAuthorityScope, root map[string]json.Raw
 			if json.Unmarshal(v, &images) != nil {
 				return nil, fmt.Errorf("invalid images section")
 			}
-			for key, role := range map[string]string{"posters": "poster", "backdrops": "backdrop", "logos": "logo"} {
-				if raw, ok := images[key]; ok {
-					var arr []json.RawMessage
-					if err := json.Unmarshal(raw, &arr); err != nil {
-						return nil, err
-					}
-					if err := add(scope.EntityKind, scope.TMDBID, -1, -1, role, scope.Endpoint+"|"+scope.Locale+"|"+scope.ScopeKey+"|images."+key, arr, true); err != nil {
-						return nil, err
-					}
+			for _, pair := range [][2]string{{"posters", "poster"}, {"backdrops", "backdrop"}, {"logos", "logo"}} {
+				if err := addFirstImageFallback(images, pair[0], pair[1], scope.EntityKind, scope.TMDBID, -1, -1); err != nil {
+					return nil, err
 				}
 			}
 		}
 	}
 	if scope.EntityKind == "season" || scope.EntityKind == "episode" {
-		role := "poster"
-		key := "poster_path"
+		role, key, arrKey := "poster", "poster_path", "posters"
 		if scope.EntityKind == "episode" {
-			role = "still"
-			key = "still_path"
+			role, key, arrKey = "still", "still_path", "stills"
 		}
-		if err := addRoot(key, role, scope.EntityKind, scope.TMDBID, scope.SeasonNumber, scope.EpisodeNumber, scope.Endpoint+"|"+scope.Locale+"|"+scope.ScopeKey+"|root"); err != nil {
+		if err := addRoot(key, role, scope.EntityKind, scope.TMDBID, scope.SeasonNumber, scope.EpisodeNumber); err != nil {
 			return nil, err
 		}
 		if raw, ok := root["images"]; ok {
@@ -1085,23 +1074,12 @@ func extractTMDBArtworkGroups(scope tmdbAuthorityScope, root map[string]json.Raw
 			if json.Unmarshal(raw, &images) != nil {
 				return nil, fmt.Errorf("invalid images section")
 			}
-			arrKey := "posters"
-			if role == "still" {
-				arrKey = "stills"
-			}
-			if v, ok := images[arrKey]; ok {
-				var arr []json.RawMessage
-				if json.Unmarshal(v, &arr) != nil {
-					return nil, fmt.Errorf("invalid artwork set")
-				}
-				if err := add(scope.EntityKind, scope.TMDBID, scope.SeasonNumber, scope.EpisodeNumber, role, scope.Endpoint+"|"+scope.Locale+"|"+scope.ScopeKey+"|images."+arrKey, arr, true); err != nil {
-					return nil, err
-				}
+			if err := addFirstImageFallback(images, arrKey, role, scope.EntityKind, scope.TMDBID, scope.SeasonNumber, scope.EpisodeNumber); err != nil {
+				return nil, err
 			}
 		}
 	}
 	if raw, ok := root["seasons"]; ok {
-		groups = append(groups, tmdbArtworkGroup{EntityKind: "season", TMDBID: scope.TMDBID, SeasonNumber: -1, EpisodeNumber: -1, Role: "poster", SourceScope: tmdbArtworkSource(scope, "embedded_seasons"), ClearScope: true})
 		var seasons []map[string]json.RawMessage
 		if json.Unmarshal(raw, &seasons) != nil {
 			return nil, fmt.Errorf("invalid season list")
@@ -1113,10 +1091,9 @@ func extractTMDBArtworkGroups(scope tmdbAuthorityScope, root map[string]json.Raw
 			}
 			var path string
 			if json.Unmarshal(season["poster_path"], &path) == nil && path != "" {
-				if !validTMDBArtworkPath(path) {
+				if err := addPreferred("season", scope.TMDBID, sn, -1, "poster", path); err != nil {
 					return nil, fmt.Errorf("invalid season artwork path")
 				}
-				groups = append(groups, tmdbArtworkGroup{EntityKind: "season", TMDBID: scope.TMDBID, SeasonNumber: sn, EpisodeNumber: -1, Role: "poster", SourceScope: tmdbArtworkSource(scope, "embedded_seasons"), Paths: []tmdbArtworkPath{{EntityKind: "season", TMDBID: scope.TMDBID, SeasonNumber: sn, EpisodeNumber: -1, Role: "poster", Path: path, SourceScope: tmdbArtworkSource(scope, "embedded_seasons"), Preferred: true}}})
 			}
 		}
 	}
@@ -1127,7 +1104,6 @@ func extractTMDBArtworkGroups(scope tmdbAuthorityScope, root map[string]json.Raw
 		}
 		for _, list := range []string{"cast", "crew", "guest_stars"} {
 			if v, ok := credits[list]; ok {
-				groups = append(groups, tmdbArtworkGroup{EntityKind: "person", Role: "profile", SourceScope: tmdbArtworkSource(scope, "credits."+list), ClearScope: true})
 				var people []map[string]json.RawMessage
 				if json.Unmarshal(v, &people) != nil {
 					return nil, fmt.Errorf("invalid credits people")
@@ -1138,17 +1114,14 @@ func extractTMDBArtworkGroups(scope tmdbAuthorityScope, root map[string]json.Raw
 					if json.Unmarshal(person["id"], &id) != nil || id <= 0 || json.Unmarshal(person["profile_path"], &path) != nil || path == "" {
 						continue
 					}
-					if !validTMDBArtworkPath(path) {
+					if err := addPreferred("person", id, -1, -1, "profile", path); err != nil {
 						return nil, fmt.Errorf("invalid profile path")
 					}
-					src := tmdbArtworkSource(scope, "credits."+list)
-					groups = append(groups, tmdbArtworkGroup{EntityKind: "person", TMDBID: id, SeasonNumber: -1, EpisodeNumber: -1, Role: "profile", SourceScope: src, Paths: []tmdbArtworkPath{{EntityKind: "person", TMDBID: id, SeasonNumber: -1, EpisodeNumber: -1, Role: "profile", Path: path, SourceScope: src, Preferred: true}}})
 				}
 			}
 		}
 	}
 	if raw, ok := root["episodes"]; ok {
-		groups = append(groups, tmdbArtworkGroup{EntityKind: "episode", TMDBID: scope.TMDBID, SeasonNumber: scope.SeasonNumber, EpisodeNumber: -1, Role: "still", SourceScope: tmdbArtworkSource(scope, "embedded_episodes"), ClearScope: true})
 		var eps []map[string]json.RawMessage
 		if json.Unmarshal(raw, &eps) != nil {
 			return nil, fmt.Errorf("invalid episode list")
@@ -1163,10 +1136,9 @@ func extractTMDBArtworkGroups(scope tmdbAuthorityScope, root map[string]json.Raw
 				continue
 			}
 			if json.Unmarshal(ep["still_path"], &path) == nil && path != "" {
-				if !validTMDBArtworkPath(path) {
+				if err := addPreferred("episode", scope.TMDBID, sn, en, "still", path); err != nil {
 					return nil, fmt.Errorf("invalid episode still path")
 				}
-				groups = append(groups, tmdbArtworkGroup{EntityKind: "episode", TMDBID: scope.TMDBID, SeasonNumber: sn, EpisodeNumber: en, Role: "still", SourceScope: tmdbArtworkSource(scope, "embedded_episodes"), Paths: []tmdbArtworkPath{{EntityKind: "episode", TMDBID: scope.TMDBID, SeasonNumber: sn, EpisodeNumber: en, Role: "still", Path: path, SourceScope: tmdbArtworkSource(scope, "embedded_episodes"), Preferred: true}}})
 			}
 			if rawGuests, ok := ep["guest_stars"]; ok {
 				var guests []map[string]json.RawMessage
@@ -1184,14 +1156,15 @@ func extractTMDBArtworkGroups(scope tmdbAuthorityScope, root map[string]json.Raw
 					} else if json.Unmarshal(value, &profile) != nil || !validTMDBArtworkPath(profile) {
 						return nil, fmt.Errorf("invalid guest profile path")
 					}
-					source := tmdbArtworkSource(scope, fmt.Sprintf("episodes.%d.%d.guest_stars", sn, en))
-					groups = append(groups, tmdbArtworkGroup{EntityKind: "person", TMDBID: personID, SeasonNumber: -1, EpisodeNumber: -1, Role: "profile", SourceScope: source, Paths: []tmdbArtworkPath{{EntityKind: "person", TMDBID: personID, SeasonNumber: -1, EpisodeNumber: -1, Role: "profile", Path: profile, SourceScope: source, Preferred: true}}})
+					if err := addPreferred("person", personID, -1, -1, "profile", profile); err != nil {
+						return nil, fmt.Errorf("invalid guest profile path")
+					}
 				}
 			}
 		}
 	}
 	if scope.EntityKind == "person" {
-		if err := addRoot("profile_path", "profile", "person", scope.TMDBID, -1, -1, tmdbArtworkSource(scope, "root")); err != nil {
+		if err := addRoot("profile_path", "profile", "person", scope.TMDBID, -1, -1); err != nil {
 			return nil, err
 		}
 		if raw, ok := root["images"]; ok {
@@ -1199,26 +1172,20 @@ func extractTMDBArtworkGroups(scope tmdbAuthorityScope, root map[string]json.Raw
 			if json.Unmarshal(raw, &images) != nil {
 				return nil, fmt.Errorf("invalid person images section")
 			}
-			if value, ok := images["profiles"]; ok {
-				var entries []json.RawMessage
-				if json.Unmarshal(value, &entries) != nil {
-					return nil, fmt.Errorf("invalid profile image set")
-				}
-				if err := add("person", scope.TMDBID, -1, -1, "profile", tmdbArtworkSource(scope, "images.profiles"), entries, true); err != nil {
-					return nil, err
-				}
+			if err := addFirstImageFallback(images, "profiles", "profile", "person", scope.TMDBID, -1, -1); err != nil {
+				return nil, fmt.Errorf("invalid profile image set")
 			}
 		}
 	}
 	if scope.EntityKind == "collection" {
 		for key, role := range map[string]string{"poster_path": "poster", "backdrop_path": "backdrop"} {
-			if err := addRoot(key, role, "collection", scope.TMDBID, -1, -1, tmdbArtworkSource(scope, "root")); err != nil {
+			if err := addRoot(key, role, "collection", scope.TMDBID, -1, -1); err != nil {
 				return nil, err
 			}
 		}
 	}
 	if scope.EntityKind == "company" || scope.EntityKind == "network" {
-		if err := addRoot("logo_path", "logo", scope.EntityKind, scope.TMDBID, -1, -1, tmdbArtworkSource(scope, "root")); err != nil {
+		if err := addRoot("logo_path", "logo", scope.EntityKind, scope.TMDBID, -1, -1); err != nil {
 			return nil, err
 		}
 	}
@@ -1232,14 +1199,13 @@ func extractTMDBArtworkGroups(scope tmdbAuthorityScope, root map[string]json.Raw
 			return nil, fmt.Errorf("invalid collection identity")
 		}
 		for key, role := range map[string]string{"poster_path": "poster", "backdrop_path": "backdrop"} {
-			if value, ok := collection[key]; ok {
+			if value, ok := collection[key]; ok && string(value) != "null" {
 				var path string
-				if string(value) != "null" && (json.Unmarshal(value, &path) != nil || !validTMDBArtworkPath(path)) {
+				if json.Unmarshal(value, &path) != nil || !validTMDBArtworkPath(path) {
 					return nil, fmt.Errorf("invalid collection artwork path")
 				}
-				if path != "" {
-					source := tmdbArtworkSource(scope, "collection."+key)
-					groups = append(groups, tmdbArtworkGroup{EntityKind: "collection", TMDBID: id, SeasonNumber: -1, EpisodeNumber: -1, Role: role, SourceScope: source, Paths: []tmdbArtworkPath{{EntityKind: "collection", TMDBID: id, SeasonNumber: -1, EpisodeNumber: -1, Role: role, Path: path, SourceScope: source, Preferred: true}}})
+				if err := addPreferred("collection", id, -1, -1, role, path); err != nil {
+					return nil, fmt.Errorf("invalid collection artwork path")
 				}
 			}
 		}
@@ -1255,17 +1221,14 @@ func extractTMDBArtworkGroups(scope tmdbAuthorityScope, root map[string]json.Raw
 				if json.Unmarshal(item["id"], &id) != nil || id <= 0 {
 					continue
 				}
-				if value, ok := item["logo_path"]; ok {
+				if value, ok := item["logo_path"]; ok && string(value) != "null" {
 					var path string
-					if string(value) != "null" && (json.Unmarshal(value, &path) != nil || !validTMDBArtworkPath(path)) {
+					if json.Unmarshal(value, &path) != nil || !validTMDBArtworkPath(path) {
 						return nil, fmt.Errorf("invalid logo path")
 					}
-					source := tmdbArtworkSource(scope, key+":"+fmt.Sprint(id))
-					g := tmdbArtworkGroup{EntityKind: entity, TMDBID: id, SeasonNumber: -1, EpisodeNumber: -1, Role: "logo", SourceScope: source}
-					if path != "" {
-						g.Paths = []tmdbArtworkPath{{EntityKind: entity, TMDBID: id, SeasonNumber: -1, EpisodeNumber: -1, Role: "logo", Path: path, SourceScope: source, Preferred: true}}
+					if err := addPreferred(entity, id, -1, -1, "logo", path); err != nil {
+						return nil, fmt.Errorf("invalid logo path")
 					}
-					groups = append(groups, g)
 				}
 			}
 		}
@@ -1280,17 +1243,14 @@ func extractTMDBArtworkGroups(scope tmdbAuthorityScope, root map[string]json.Raw
 			if json.Unmarshal(person["id"], &id) != nil || id <= 0 {
 				continue
 			}
-			if value, ok := person["profile_path"]; ok {
+			if value, ok := person["profile_path"]; ok && string(value) != "null" {
 				var path string
-				if string(value) != "null" && (json.Unmarshal(value, &path) != nil || !validTMDBArtworkPath(path)) {
+				if json.Unmarshal(value, &path) != nil || !validTMDBArtworkPath(path) {
 					return nil, fmt.Errorf("invalid creator profile path")
 				}
-				source := tmdbArtworkSource(scope, "created_by")
-				g := tmdbArtworkGroup{EntityKind: "person", TMDBID: id, SeasonNumber: -1, EpisodeNumber: -1, Role: "profile", SourceScope: source}
-				if path != "" {
-					g.Paths = []tmdbArtworkPath{{EntityKind: "person", TMDBID: id, SeasonNumber: -1, EpisodeNumber: -1, Role: "profile", Path: path, SourceScope: source, Preferred: true}}
+				if err := addPreferred("person", id, -1, -1, "profile", path); err != nil {
+					return nil, fmt.Errorf("invalid creator profile path")
 				}
-				groups = append(groups, g)
 			}
 		}
 	}
@@ -1308,38 +1268,30 @@ func reconcileTMDBArtwork(ctx context.Context, tx pgx.Tx, groups []tmdbArtworkGr
 		if len(g.Paths) == 0 {
 			continue
 		}
-		var tag pgconn.CommandTag
-		var err error
-		if g.ClearScope {
-			if g.TMDBID > 0 {
-				tag, err = tx.Exec(ctx, `DELETE FROM catalog.tmdb_artwork_paths WHERE entity_kind=$1 AND tmdb_id=$2 AND role=$3 AND source_scope=$4`, g.EntityKind, g.TMDBID, g.Role, g.SourceScope)
-			} else {
-				tag, err = tx.Exec(ctx, `DELETE FROM catalog.tmdb_artwork_paths WHERE entity_kind=$1 AND role=$2 AND source_scope=$3`, g.EntityKind, g.Role, g.SourceScope)
-			}
-		} else {
-			paths := make([]string, 0, len(g.Paths))
-			langs := make([]string, 0, len(g.Paths))
-			for _, p := range g.Paths {
-				paths = append(paths, p.Path)
-				langs = append(langs, p.Language)
-			}
-			tag, err = tx.Exec(ctx, `DELETE FROM catalog.tmdb_artwork_paths a WHERE entity_kind=$1 AND tmdb_id=$2 AND season_number=$3 AND episode_number=$4 AND role=$5 AND source_scope=$6 AND NOT EXISTS(SELECT 1 FROM unnest($7::text[],$8::text[]) AS v(path,language) WHERE v.path=a.path AND v.language=a.language)`, g.EntityKind, g.TMDBID, g.SeasonNumber, g.EpisodeNumber, g.Role, g.SourceScope, paths, langs)
-		}
+		p := g.Paths[0]
+		delTag, err := tx.Exec(ctx, `DELETE FROM catalog.tmdb_artwork_paths
+WHERE entity_kind=$1 AND tmdb_id=$2 AND season_number=$3 AND episode_number=$4 AND role=$5
+  AND NOT (language='' AND source_scope='' AND path=$6)`,
+			p.EntityKind, p.TMDBID, p.SeasonNumber, p.EpisodeNumber, p.Role, p.Path)
 		if err != nil {
 			return rows, changed, err
 		}
-		if tag.RowsAffected() > 0 {
+		if delTag.RowsAffected() > 0 {
 			changed = true
 		}
-		for _, p := range g.Paths {
-			tag, err = tx.Exec(ctx, `INSERT INTO catalog.tmdb_artwork_paths(entity_kind,tmdb_id,season_number,episode_number,role,path,language,width,height,aspect_ratio,vote_average,vote_count,file_type,source_scope,preferred,observed_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT(entity_kind,tmdb_id,season_number,episode_number,role,language,source_scope,path) DO UPDATE SET width=EXCLUDED.width,height=EXCLUDED.height,aspect_ratio=EXCLUDED.aspect_ratio,vote_average=EXCLUDED.vote_average,vote_count=EXCLUDED.vote_count,file_type=EXCLUDED.file_type,preferred=EXCLUDED.preferred,observed_at=EXCLUDED.observed_at WHERE (catalog.tmdb_artwork_paths.width,catalog.tmdb_artwork_paths.height,catalog.tmdb_artwork_paths.aspect_ratio,catalog.tmdb_artwork_paths.vote_average,catalog.tmdb_artwork_paths.vote_count,catalog.tmdb_artwork_paths.file_type,catalog.tmdb_artwork_paths.preferred) IS DISTINCT FROM (EXCLUDED.width,EXCLUDED.height,EXCLUDED.aspect_ratio,EXCLUDED.vote_average,EXCLUDED.vote_count,EXCLUDED.file_type,EXCLUDED.preferred)`, p.EntityKind, p.TMDBID, p.SeasonNumber, p.EpisodeNumber, p.Role, p.Path, p.Language, p.Width, p.Height, p.AspectRatio, p.VoteAverage, p.VoteCount, p.FileType, p.SourceScope, p.Preferred, observedAt)
-			if err != nil {
-				return rows, changed, err
-			}
-			rows++
-			if tag.RowsAffected() > 0 {
-				changed = true
-			}
+		insTag, err := tx.Exec(ctx, `INSERT INTO catalog.tmdb_artwork_paths(entity_kind,tmdb_id,season_number,episode_number,role,path,language,width,height,aspect_ratio,vote_average,vote_count,file_type,source_scope,preferred,observed_at)
+VALUES($1,$2,$3,$4,$5,$6,'',$7,$8,$9,$10,$11,$12,'',true,$13)
+ON CONFLICT(entity_kind,tmdb_id,season_number,episode_number,role,language,source_scope,path) DO UPDATE
+SET preferred=true, observed_at=EXCLUDED.observed_at
+WHERE catalog.tmdb_artwork_paths.preferred IS DISTINCT FROM true`,
+			p.EntityKind, p.TMDBID, p.SeasonNumber, p.EpisodeNumber, p.Role, p.Path,
+			p.Width, p.Height, p.AspectRatio, p.VoteAverage, p.VoteCount, p.FileType, observedAt)
+		if err != nil {
+			return rows, changed, err
+		}
+		rows++
+		if insTag.RowsAffected() > 0 {
+			changed = true
 		}
 	}
 	return rows, changed, nil

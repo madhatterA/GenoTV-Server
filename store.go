@@ -188,12 +188,14 @@ func (s *pgStore) hotKeys(ctx context.Context, limit int, window string) ([]stri
 	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
-// 7.8 prune: search/discover rows not hit in 14 days, hit counters older than
-// 90 days, any row fetched more than 180 days ago (TMDB API terms cap).
+// 7.8 prune: bounded retention for ephemeral responses, negative 404s,
+// hit counters, and completed authoritative/ingestion queue rows.
 func (s *pgStore) prune(ctx context.Context) error {
 	for _, sql := range []string{
-		`DELETE FROM responses WHERE kind IN ('search','discover')
-		   AND key NOT IN (SELECT key FROM daily_hits WHERE day > current_date - 14)`,
+		`DELETE FROM responses WHERE status = 404 AND fetched_at < now() - interval '2 days'`,
+		`DELETE FROM responses WHERE kind IN ('search','discover','list','trending')
+		   AND (fetched_at < now() - interval '14 days'
+		        OR key NOT IN (SELECT key FROM daily_hits WHERE day > current_date - 14))`,
 		`DELETE FROM daily_hits WHERE day < current_date - 90`,
 		`DELETE FROM responses WHERE fetched_at < now() - interval '180 days'`,
 		`DELETE FROM upstream_negative_cache WHERE expires_at < now() - interval '7 days'`,
@@ -201,6 +203,24 @@ func (s *pgStore) prune(ctx context.Context) error {
 	} {
 		if _, err := s.pool.Exec(ctx, sql); err != nil {
 			return err
+		}
+	}
+	for _, q := range []struct {
+		table string
+		sql   string
+	}{
+		{"catalog.tmdb_authoritative_fetch_queue", `DELETE FROM catalog.tmdb_authoritative_fetch_queue WHERE status = 'done'`},
+		{"catalog.tmdb_authoritative_response_queue", `DELETE FROM catalog.tmdb_authoritative_response_queue WHERE status IN ('done','review') AND created_at < now() - interval '7 days'`},
+		{"catalog.tmdb_identity_resolution_queue", `DELETE FROM catalog.tmdb_identity_resolution_queue WHERE status = 'done'`},
+	} {
+		var exists bool
+		if err := s.pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, q.table).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			if _, err := s.pool.Exec(ctx, q.sql); err != nil {
+				return err
+			}
 		}
 	}
 	_, err := s.pool.Exec(ctx, `VACUUM (ANALYZE) responses`)

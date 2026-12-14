@@ -434,23 +434,39 @@ func (c *tmdbClient) blockAuthentication(ctx context.Context, status int) {
 	_, _ = c.pool.Exec(ctx, `INSERT INTO tmdb_provider_auth_status(singleton,blocked,credential_fingerprint,status_code,blocked_at,updated_at) VALUES(true,true,$1,$2,now(),now()) ON CONFLICT(singleton) DO UPDATE SET blocked=true,credential_fingerprint=EXCLUDED.credential_fingerprint,status_code=EXCLUDED.status_code,blocked_at=now(),updated_at=now()`, c.credentialFingerprint(), status)
 }
 
+type fetchOptions struct {
+	force                  bool
+	skipResponseCache      bool
+	skipAuthoritativeQueue bool
+}
+
 // fetchSingle deduplicates concurrent misses on one key (7.4 step 4:
 // 100 users asking at once = 1 TMDB call), stores the row and returns it.
 func (s *server) fetchSingle(ctx context.Context, key, path string, q url.Values, kind string, background bool) (*storedResponse, error) {
-	return s.fetchSingleWithRefresh(ctx, key, path, q, kind, background, false)
+	return s.fetchSingleWithOptions(ctx, key, path, q, kind, background, fetchOptions{})
 }
 
 func (s *server) fetchSingleForce(ctx context.Context, key, path string, q url.Values, kind string, background bool) (*storedResponse, error) {
-	return s.fetchSingleWithRefresh(ctx, key, path, q, kind, background, true)
+	return s.fetchSingleWithOptions(ctx, key, path, q, kind, background, fetchOptions{force: true})
 }
 
 func (s *server) fetchSingleWithRefresh(ctx context.Context, key, path string, q url.Values, kind string, background, force bool) (*storedResponse, error) {
+	return s.fetchSingleWithOptions(ctx, key, path, q, kind, background, fetchOptions{force: force})
+}
+
+func (s *server) fetchSingleWithOptions(ctx context.Context, key, path string, q url.Values, kind string, background bool, opts fetchOptions) (*storedResponse, error) {
 	if !populationEnabled() && background && !s.tmdbCatalogueEnabled() {
 		return nil, errPopulationDisabled
 	}
+	persistedAuthoritative := false
 	v, err, _ := s.tmdb.sf.Do(key, func() (any, error) {
-		if existing, err := s.store.get(ctx, key); err == nil && existing != nil && existing.fresh.After(time.Now()) && !force {
-			return existing, nil // another goroutine refreshed it while we waited
+		if !opts.skipResponseCache && !opts.force {
+			if existing, found, err := s.loadTMDBAuthoritativeRecord(ctx, path, q); err == nil && found && existing != nil && existing.fresh.After(time.Now()) {
+				return existing, nil
+			}
+			if existing, err := s.store.get(ctx, key); err == nil && existing != nil && existing.fresh.After(time.Now()) {
+				return existing, nil // another goroutine refreshed it while we waited
+			}
 		}
 		f, err := s.tmdb.fetchOne(ctx, key, path, q, kind, background)
 		if err != nil {
@@ -460,6 +476,21 @@ func (s *server) fetchSingleWithRefresh(ctx context.Context, key, path string, q
 		result := &storedResponse{status: f.status, body: f.body, etag: f.etag, fresh: fresh, fetchedAt: time.Now(), kind: f.kind}
 		if !populationEnabled() && !s.tmdbCatalogueEnabled() {
 			return result, nil
+		}
+		if opts.skipResponseCache {
+			return result, nil
+		}
+		// Authoritative 200 responses go directly into catalog.tmdb_authoritative_records
+		// instead of duplicating into public.responses. Keep 404s and non-authoritative
+		// routes (search, discover, trending, genre, find, configuration, etc.) in responses.
+		if f.status == http.StatusOK && s.pool != nil {
+			if scope, ok := tmdbAuthorityRequestScope(path, q); ok && s.hasAuthoritativeTables(ctx) {
+				if err := s.persistTMDBAuthoritativeFromFetch(ctx, scope, result.fetchedAt, gunzipBytes(f.body)); err != nil {
+					return nil, err
+				}
+				persistedAuthoritative = true
+				return result, nil
+			}
 		}
 		_, id := pathTmdbID(path)
 		if err := s.store.put(ctx, &putRequest{
@@ -483,7 +514,7 @@ func (s *server) fetchSingleWithRefresh(ctx context.Context, key, path string, q
 		return nil, err
 	}
 	res, _ := v.(*storedResponse)
-	if res != nil {
+	if res != nil && !opts.skipAuthoritativeQueue && !persistedAuthoritative {
 		if err := s.enqueueTMDBAuthoritativeResponse(ctx, path, q, res); err != nil {
 			return nil, err
 		}

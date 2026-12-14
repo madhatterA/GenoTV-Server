@@ -119,14 +119,139 @@ func supersetTMDBAuthorityScope(scope tmdbAuthorityScope, q url.Values) (tmdbAut
 	return tmdbAuthorityScope{}, false
 }
 
-// serveTMDBAuthoritativeRecord is an offline strict read. It does not consult
-// the expiring HTTP cache and never starts a provider request.
-func (s *server) serveTMDBAuthoritativeRecord(w http.ResponseWriter, r *http.Request, path string) bool {
+func (s *server) hasAuthoritativeTables(ctx context.Context) bool {
 	if s.pool == nil {
 		return false
 	}
 	var available bool
-	if err := s.pool.QueryRow(r.Context(), `SELECT to_regclass('catalog.tmdb_authoritative_records') IS NOT NULL AND to_regclass('catalog.tmdb_artwork_paths') IS NOT NULL`).Scan(&available); err != nil || !available {
+	return s.pool.QueryRow(ctx, `SELECT to_regclass('catalog.tmdb_authoritative_records') IS NOT NULL AND to_regclass('catalog.tmdb_artwork_paths') IS NOT NULL`).Scan(&available) == nil && available
+}
+
+// persistTMDBAuthoritativeFromFetch persists a fetched 200 authoritative response
+// directly into catalog.tmdb_authoritative_records (and reconciles canonical fields
+// when a catalog.titles row exists), avoiding dual-writes to public.responses.
+func (s *server) persistTMDBAuthoritativeFromFetch(ctx context.Context, scope tmdbAuthorityScope, fetchedAt time.Time, body []byte) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	if _, storeErr := storeTMDBAuthoritativeResponse(ctx, tx, scope, fetchedAt, body); storeErr == nil {
+		if s.tmdbCatalogueEnabled() {
+			if qErr := queueTMDBRelatedDetails(ctx, tx, scope, body); qErr != nil {
+				_ = tx.Rollback(ctx)
+				return qErr
+			}
+		}
+		return tx.Commit(ctx)
+	} else if errors.Is(storeErr, errTMDBAuthorityStale) {
+		_ = tx.Rollback(ctx)
+		return nil
+	} else {
+		_ = tx.Rollback(ctx)
+	}
+	// Fallback when a live /3/* entity is not yet in catalog.titles: store the
+	// validated response directly into catalog.tmdb_authoritative_records.
+	if err := scope.validate(); err != nil {
+		return nil
+	}
+	if _, err := validateTMDBAuthorityBody(scope, body); err != nil {
+		return nil
+	}
+	sum := sha256.Sum256(body)
+	_, err = s.pool.Exec(ctx, `INSERT INTO catalog.tmdb_authoritative_records(entity_kind,tmdb_id,season_number,episode_number,endpoint,locale,scope_key,fetched_at,response_sha256,response)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)
+ON CONFLICT(entity_kind,tmdb_id,season_number,episode_number,endpoint,locale,scope_key) DO UPDATE
+SET fetched_at=EXCLUDED.fetched_at,response_sha256=EXCLUDED.response_sha256,response=EXCLUDED.response,updated_at=clock_timestamp()
+WHERE EXCLUDED.fetched_at>catalog.tmdb_authoritative_records.fetched_at`,
+		scope.EntityKind, scope.TMDBID, normalizedSeason(scope), normalizedEpisode(scope),
+		scope.Endpoint, scope.Locale, scope.ScopeKey, fetchedAt, hex.EncodeToString(sum[:]), string(body))
+	return err
+}
+
+// loadTMDBAuthoritativeRecord loads a hydrated authoritative entity for /3/*
+// live serving, computing freshness from fetched_at + titleFresh/classify TTL.
+func (s *server) loadTMDBAuthoritativeRecord(ctx context.Context, path string, q url.Values) (*storedResponse, bool, error) {
+	if !s.hasAuthoritativeTables(ctx) {
+		return nil, false, nil
+	}
+	scope, ok := tmdbAuthorityRequestScope(path, q)
+	if !ok {
+		return nil, false, nil
+	}
+	recordScope := scope
+	var body []byte
+	var fetchedAt time.Time
+	queryRecord := func(sc tmdbAuthorityScope) error {
+		return s.pool.QueryRow(ctx, `SELECT response,fetched_at FROM catalog.tmdb_authoritative_records
+WHERE entity_kind=$1 AND tmdb_id=$2 AND season_number=$3 AND episode_number=$4
+AND endpoint=$5 AND locale=$6 AND scope_key=$7`, sc.EntityKind, sc.TMDBID,
+			normalizedSeason(sc), normalizedEpisode(sc), sc.Endpoint, sc.Locale, sc.ScopeKey).Scan(&body, &fetchedAt)
+	}
+	err := queryRecord(recordScope)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if superset, hasSuperset := supersetTMDBAuthorityScope(scope, q); hasSuperset {
+			if supErr := queryRecord(superset); supErr == nil {
+				recordScope = superset
+				err = nil
+			} else if !errors.Is(supErr, pgx.ErrNoRows) {
+				err = supErr
+			}
+		}
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var document map[string]json.RawMessage
+	if len(body) == 0 || len(body) > 8<<20 || json.Unmarshal(body, &document) != nil || document == nil {
+		return nil, false, nil
+	}
+	if scope.EntityKind == "movie" || scope.EntityKind == "tv" {
+		if err := s.overlayTMDBCanonicalEmptyValues(ctx, scope, document); err != nil {
+			return nil, false, err
+		}
+	}
+	asked := extrasAsked(q)
+	if err := s.hydrateTMDBArtworkPaths(ctx, recordScope, document, asked["images"]); err != nil {
+		return nil, false, err
+	}
+	if !asked["images"] && scope.EntityKind != "movie" && scope.EntityKind != "tv" {
+		delete(document, "images")
+	}
+	encoded, err := json.Marshal(document)
+	if err != nil {
+		return nil, false, err
+	}
+	gz := gzipBytes(encoded)
+	sum := sha256.Sum256(gz)
+	kind, ttl := classify(path)
+	var span time.Duration
+	switch kind {
+	case "movie", "tv", "season":
+		if decoded := decodeBody(encoded); decoded != nil {
+			span = titleFresh(kind, decoded)
+		} else {
+			span = titleFreshLive
+		}
+	default:
+		span = ttl.db
+	}
+	return &storedResponse{
+		status:    http.StatusOK,
+		body:      gz,
+		etag:      hex.EncodeToString(sum[:]),
+		fresh:     fetchedAt.Add(span),
+		fetchedAt: fetchedAt,
+		kind:      kind,
+	}, true, nil
+}
+
+// serveTMDBAuthoritativeRecord is an offline strict read. It does not consult
+// the expiring HTTP cache and never starts a provider request.
+func (s *server) serveTMDBAuthoritativeRecord(w http.ResponseWriter, r *http.Request, path string) bool {
+	if !s.hasAuthoritativeTables(r.Context()) {
 		return false
 	}
 	scope, ok := tmdbAuthorityRequestScope(path, r.URL.Query())
@@ -501,11 +626,9 @@ ORDER BY season_number,observed_at DESC,path`, tvID, need)
 
 func (s *server) hydrateTMDBArtworkPaths(ctx context.Context, scope tmdbAuthorityScope, document map[string]json.RawMessage, includeAlternatives bool) error {
 	entity, id, season, episode := scope.EntityKind, scope.TMDBID, normalizedSeason(scope), normalizedEpisode(scope)
-	sourcePrefix := fmt.Sprintf("%s|%s|%s|%%", scope.Endpoint, scope.Locale, scope.ScopeKey)
 	rows, err := s.pool.Query(ctx, `SELECT role,path,language,preferred FROM catalog.tmdb_artwork_paths
 WHERE entity_kind=$1 AND tmdb_id=$2 AND season_number=$3 AND episode_number=$4
-AND source_scope LIKE $5
-ORDER BY role,preferred DESC,observed_at DESC,path`, entity, id, season, episode, sourcePrefix)
+ORDER BY role,preferred DESC,observed_at DESC,path`, entity, id, season, episode)
 	if err != nil {
 		return err
 	}
@@ -725,9 +848,20 @@ func (s *server) processTMDBAuthoritativeResponse(ctx context.Context) {
 	if !s.tmdbCatalogueEnabled() || s.pool == nil {
 		return
 	}
+	for i := 0; i < 50; i++ {
+		if ctx.Err() != nil {
+			return
+		}
+		if !s.processOneTMDBAuthoritativeResponse(ctx) {
+			return
+		}
+	}
+}
+
+func (s *server) processOneTMDBAuthoritativeResponse(ctx context.Context) bool {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return
+		return false
 	}
 	defer tx.Rollback(ctx)
 	var id int64
@@ -739,23 +873,27 @@ FROM catalog.tmdb_authoritative_response_queue WHERE status='pending' ORDER BY r
 		&id, &scope.EntityKind, &scope.TMDBID, &scope.SeasonNumber, &scope.EpisodeNumber,
 		&scope.Endpoint, &scope.Locale, &scope.ScopeKey, &fetchedAt, &body)
 	if err == pgx.ErrNoRows {
-		return
+		return false
 	}
 	if err != nil {
-		return
+		return false
 	}
 	if _, err = storeTMDBAuthoritativeResponse(ctx, tx, scope, fetchedAt, body); err != nil {
 		_ = tx.Rollback(ctx)
+		if errors.Is(err, errTMDBAuthorityStale) {
+			_, _ = s.pool.Exec(ctx, `DELETE FROM catalog.tmdb_authoritative_response_queue WHERE response_id=$1`, id)
+			return true
+		}
 		_, _ = s.pool.Exec(ctx, `UPDATE catalog.tmdb_authoritative_response_queue SET status='review',attempts=attempts+1,last_error=left($2,240) WHERE response_id=$1 AND status='pending'`, id, err.Error())
-		return
+		return true
 	}
 	if err = queueTMDBRelatedDetails(ctx, tx, scope, body); err != nil {
-		return
+		return false
 	}
-	if _, err = tx.Exec(ctx, `UPDATE catalog.tmdb_authoritative_response_queue SET status='done',attempts=attempts+1,last_error=NULL WHERE response_id=$1`, id); err != nil {
-		return
+	if _, err = tx.Exec(ctx, `DELETE FROM catalog.tmdb_authoritative_response_queue WHERE response_id=$1`, id); err != nil {
+		return false
 	}
-	_ = tx.Commit(ctx)
+	return tx.Commit(ctx) == nil
 }
 
 func queueTMDBRelatedDetails(ctx context.Context, tx pgx.Tx, scope tmdbAuthorityScope, body []byte) error {
@@ -1119,8 +1257,8 @@ func (s *server) applyTMDBIdentityResolution(ctx context.Context, queueID int64,
 }
 
 // processTMDBAuthoritativeFetch admits one related detail request per tick.
-// fetchSingle shares the same limiter/cooldown and durably hands its full body
-// to the response queue before returning.
+// It shares the same limiter/cooldown and applies the response directly into
+// catalog.tmdb_authoritative_records without duplicating into public.responses.
 func (s *server) processTMDBAuthoritativeFetch(ctx context.Context) {
 	if !s.tmdbCatalogueEnabled() || s.pool == nil {
 		return
@@ -1156,7 +1294,10 @@ WHERE (status='pending' AND due_at<=now()) OR (status='processing' AND lease_exp
 	key, err := canonicalKey(path, q)
 	var response *storedResponse
 	if err == nil {
-		response, err = s.fetchSingle(ctx, key, path, q, kind, true)
+		response, err = s.fetchSingleWithOptions(ctx, key, path, q, kind, true, fetchOptions{
+			skipResponseCache:      true,
+			skipAuthoritativeQueue: true,
+		})
 	}
 	status := "done"
 	lastError := ""
@@ -1166,10 +1307,44 @@ WHERE (status='pending' AND due_at<=now()) OR (status='processing' AND lease_exp
 			status = "review"
 		}
 		lastError = scrub(err.Error())
-	}
-	if response != nil && response.status != http.StatusOK {
+	} else if response != nil && response.status != http.StatusOK {
 		status = "review"
-		lastError = "TMDB season detail returned non-success status"
+		lastError = "TMDB detail returned non-success status"
+	} else if response != nil {
+		scope, ok := tmdbAuthorityRequestScope(path, q)
+		if !ok {
+			status = "review"
+			lastError = "invalid TMDB authoritative fetch scope"
+		} else {
+			body := gunzipBytes(response.body)
+			applyTx, txErr := s.pool.Begin(ctx)
+			if txErr != nil {
+				status = "pending"
+				lastError = txErr.Error()
+			} else {
+				_, storeErr := storeTMDBAuthoritativeResponse(ctx, applyTx, scope, response.fetchedAt, body)
+				if errors.Is(storeErr, errTMDBAuthorityStale) {
+					_ = applyTx.Rollback(ctx)
+				} else if storeErr != nil {
+					_ = applyTx.Rollback(ctx)
+					status = "review"
+					lastError = storeErr.Error()
+				} else if qErr := queueTMDBRelatedDetails(ctx, applyTx, scope, body); qErr != nil {
+					_ = applyTx.Rollback(ctx)
+					status = "pending"
+					lastError = qErr.Error()
+				} else if _, uErr := applyTx.Exec(ctx, `UPDATE catalog.tmdb_authoritative_fetch_queue SET status='done',due_at=now(),last_error=NULL,lease_token=NULL,lease_expires=NULL WHERE work_id=$1 AND status='processing' AND lease_token=$2`, id, token); uErr != nil {
+					_ = applyTx.Rollback(ctx)
+					status = "pending"
+					lastError = uErr.Error()
+				} else if cErr := applyTx.Commit(ctx); cErr == nil {
+					return
+				} else {
+					status = "pending"
+					lastError = cErr.Error()
+				}
+			}
+		}
 	}
 	delay := "0 seconds"
 	if status == "pending" {

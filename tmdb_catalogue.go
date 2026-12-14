@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -129,7 +127,10 @@ func (s *server) processTMDBCatalogue(ctx context.Context, w tmdbCatalogueWork) 
 	if err != nil {
 		return err
 	}
-	res, err := s.fetchSingle(ctx, key, path, q, w.kind, true)
+	res, err := s.fetchSingleWithOptions(ctx, key, path, q, w.kind, true, fetchOptions{
+		skipResponseCache:      true,
+		skipAuthoritativeQueue: true,
+	})
 	if err != nil {
 		return err
 	}
@@ -148,8 +149,6 @@ func (s *server) processTMDBCatalogue(ctx context.Context, w tmdbCatalogueWork) 
 	if imdb != "" && !tmdbIMDbID.MatchString(imdb) {
 		imdb = ""
 	}
-	candidateIMDb := imdb
-	sum := sha256.Sum256(body)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -164,13 +163,13 @@ FROM tmdb_catalogue_queue WHERE media_type=$1 AND tmdb_id=$2 FOR UPDATE`, w.kind
 	if err != nil || !owned {
 		return fmt.Errorf("TMDB catalogue lease fence lost")
 	}
-	var beforeImage []byte
-	if err := tx.QueryRow(ctx, `SELECT jsonb_build_object('imdb_id',imdb_id,'imdb_id_source',imdb_id_source,'imdb_verified',imdb_verified,'tvdb_id',tvdb_id,'tmdb_rating',tmdb_rating,'tmdb_votes',tmdb_votes,'popularity',popularity) FROM catalog.titles WHERE kind=$1 AND tmdb_id=$2 FOR UPDATE`, w.kind, w.id).Scan(&beforeImage); err != nil {
+	var titleExists int
+	if err := tx.QueryRow(ctx, `SELECT 1 FROM catalog.titles WHERE kind=$1 AND tmdb_id=$2 FOR UPDATE`, w.kind, w.id).Scan(&titleExists); err != nil {
 		return err
 	}
 	_, err = tx.Exec(ctx, `UPDATE catalog.titles SET
- tmdb_rating=$3,tmdb_votes=$4,popularity=$5,tmdb_api_fetched_at=now()
- WHERE kind=$1 AND tmdb_id=$2`, w.kind, w.id, details.Rating, details.Votes, details.Popularity)
+ tmdb_rating=$3,tmdb_votes=$4,popularity=$5,tmdb_api_fetched_at=GREATEST(COALESCE(tmdb_api_fetched_at,'-infinity'::timestamptz),$6)
+ WHERE kind=$1 AND tmdb_id=$2`, w.kind, w.id, details.Rating, details.Votes, details.Popularity, res.fetchedAt)
 	if err != nil {
 		return err
 	}
@@ -228,18 +227,6 @@ FROM tmdb_catalogue_queue WHERE media_type=$1 AND tmdb_id=$2 FOR UPDATE`, w.kind
 		return err
 	}
 	if err := queueTMDBRelatedDetails(ctx, tx, scope, body); err != nil {
-		return err
-	}
-	var afterImage []byte
-	if err := tx.QueryRow(ctx, `SELECT jsonb_build_object('imdb_id',imdb_id,'imdb_id_source',imdb_id_source,'imdb_verified',imdb_verified,'tvdb_id',tvdb_id,'tmdb_rating',tmdb_rating,'tmdb_votes',tmdb_votes,'popularity',popularity) FROM catalog.titles WHERE kind=$1 AND tmdb_id=$2`, w.kind, w.id).Scan(&afterImage); err != nil {
-		return err
-	}
-	disposition := "observed"
-	if candidateIMDb != "" && imdb == "" {
-		disposition = "identity_conflict"
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO tmdb_catalogue_observations(media_type,tmdb_id,imdb_id,tvdb_id,response_hash,disposition,before_image,after_image) VALUES($1,$2,NULLIF($3,''),NULLIF($4,0),$5,$6,$7::jsonb,$8::jsonb)`, w.kind, w.id, candidateIMDb, observedTVDBID, hex.EncodeToString(sum[:]), disposition, beforeImage, afterImage)
-	if err != nil {
 		return err
 	}
 	ct, err := tx.Exec(ctx, `UPDATE tmdb_catalogue_queue SET status='done',lease_token=NULL,lease_expires=NULL,last_error=NULL,updated_at=now() WHERE media_type=$1 AND tmdb_id=$2 AND status='processing' AND lease_token=$3 AND lease_expires>now()`, w.kind, w.id, w.token)

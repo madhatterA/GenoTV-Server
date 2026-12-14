@@ -225,16 +225,31 @@ func (s *server) serveCatalogue(w http.ResponseWriter, r *http.Request, database
 	if databaseOnly && !liveCatalogue && s.serveTMDBAuthoritativeRecord(w, r, path) {
 		return
 	}
-	res, err := s.store.get(ctx, key)
-	if err != nil {
-		s.log.Error("store read failed", "key", key, "err", err)
-		w.Header().Set("Cache-Control", "no-store")
-		if databaseOnly {
-			writeCatalogueError(w, http.StatusServiceUnavailable, "catalogue unavailable")
-		} else {
+	var res *storedResponse
+	if !databaseOnly {
+		authRes, authFound, authErr := s.loadTMDBAuthoritativeRecord(ctx, path, q)
+		if authErr != nil {
+			s.log.Error("authoritative read failed", "key", key, "err", authErr)
+			w.Header().Set("Cache-Control", "no-store")
 			http.Error(w, "db error", http.StatusInternalServerError)
+			return
 		}
-		return
+		if authFound {
+			res = authRes
+		}
+	}
+	if res == nil {
+		res, err = s.store.get(ctx, key)
+		if err != nil {
+			s.log.Error("store read failed", "key", key, "err", err)
+			w.Header().Set("Cache-Control", "no-store")
+			if databaseOnly {
+				writeCatalogueError(w, http.StatusServiceUnavailable, "catalogue unavailable")
+			} else {
+				http.Error(w, "db error", http.StatusInternalServerError)
+			}
+			return
+		}
 	}
 	switch now := time.Now(); {
 	case databaseOnly && !liveCatalogue && res == nil:
