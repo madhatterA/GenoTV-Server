@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type fakeDiscoverMeili struct {
@@ -286,7 +288,8 @@ func TestKeywordNameDiscoverUsesArchiveAndReturnsTaggedPage(t *testing.T) {
 	}
 }
 
-func TestDiscoverFrozenTimeDistinctGenreOrderingsAndWinnersOutsideHot(t *testing.T) {
+func discoverFixture(t *testing.T) *pgxpool.Pool {
+	t.Helper()
 	pool := startTempPG(t)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `
@@ -328,6 +331,12 @@ func TestDiscoverFrozenTimeDistinctGenreOrderingsAndWinnersOutsideHot(t *testing
 		t.Fatal(err)
 	}
 
+	return pool
+}
+
+func TestDiscoverFrozenTimeDistinctGenreOrderingsAndWinnersOutsideHot(t *testing.T) {
+	pool := discoverFixture(t)
+	ctx := context.Background()
 	frozenNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	fresh2h := frozenNow.Add(-2 * time.Hour)
 	freshEdge := frozenNow.Add(-48*time.Hour + time.Minute) // 47h59m ago: inside 48h window

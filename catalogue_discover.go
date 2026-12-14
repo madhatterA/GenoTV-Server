@@ -30,7 +30,12 @@ func NewCatalogueDiscoverHandler(discover http.Handler) http.Handler {
 			writeCatalogueError(w, http.StatusNotFound, "not found")
 			return
 		}
-		query, err := translateCatalogueDiscoverQuery(kind, r.URL.Query())
+		values, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			writeCatalogueError(w, http.StatusBadRequest, "invalid query")
+			return
+		}
+		query, err := translateCatalogueDiscoverQuery(kind, values)
 		if err != nil {
 			writeCatalogueError(w, http.StatusBadRequest, err.Error())
 			return
@@ -105,7 +110,11 @@ func NewCatalogueDiscoverHandler(discover http.Handler) http.Handler {
 		pages := int(math.Ceil(float64(response.Total) / float64(response.PageSize)))
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(map[string]any{"page": response.Page, "results": results, "total_pages": pages, "total_results": response.Total})
+		body := map[string]any{"page": response.Page, "results": results, "total_pages": pages, "total_results": response.Total}
+		if role, id, _ := discoverPerson(query, kind); id != 0 {
+			body["person_filter"] = map[string]any{"role": role, "id": id}
+		}
+		_ = json.NewEncoder(w).Encode(body)
 	})
 }
 
@@ -126,13 +135,21 @@ func translateCatalogueDiscoverQuery(kind string, input url.Values) (url.Values,
 				return nil, fmt.Errorf("adult filter")
 			}
 		case "page", "with_genres", "sort_by", "with_origin_country", "with_production_country", "primary_release_date.gte", "primary_release_date.lte", "first_air_date.gte", "first_air_date.lte", "release_date.lte", "keyword_name":
-		case "with_release_type", "vote_count.gte", "with_crew", "with_cast":
+		case "with_cast", "with_crew":
+		case "with_release_type", "vote_count.gte":
 			// Standard TMDB discover params not backed by separate GenoMeta columns are ignored gracefully.
 		default:
 			return nil, fmt.Errorf("unsupported filter %s", key)
 		}
 	}
 	query := url.Values{"type": {kind}, "page_size": {"20"}}
+	role, id, err := discoverPerson(input, kind)
+	if err != nil {
+		return nil, err
+	}
+	if id != 0 {
+		query.Set("with_"+role, strconv.FormatInt(id, 10))
+	}
 	if _, ok := input["keyword_name"]; ok {
 		name := input.Get("keyword_name")
 		if !validEntityName(name) {

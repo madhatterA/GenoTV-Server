@@ -255,8 +255,6 @@ func TestTranslateCatalogueDiscoverQueryAcceptsTMDBDefaults(t *testing.T) {
 		"with_release_type": {"4|5"},
 		"release_date.lte":  {"2026-11-26"},
 		"vote_count.gte":    {"20"},
-		"with_cast":         {"7"},
-		"with_crew":         {"8"},
 	}
 	got, err := translateCatalogueDiscoverQuery("movie", input)
 	if err != nil {
@@ -307,6 +305,29 @@ func TestCatalogueGenreIDsSupportsIMDbSciFiAndStructuredErrors(t *testing.T) {
 		}
 		if w.Code != target.status || body["success"] != false || body["status_code"] != target.code {
 			t.Fatalf("%s: status=%d body=%v", target.url, w.Code, body)
+		}
+	}
+}
+
+func TestCataloguePersonFilter(t *testing.T) {
+	for _, raw := range []string{"with_cast=", "with_cast=1&with_cast=2", "with_cast=1&with_crew=2", "with_crew=-2", "with_cast=0", "with_cast=1.5", "with_cast=9223372036854775808", "with_crew=%2B1"} {
+		input, _ := url.ParseQuery(raw)
+		if _, err := translateCatalogueDiscoverQuery("movie", input); err == nil {
+			t.Errorf("accepted %s", raw)
+		}
+	}
+	for _, key := range []string{"with_cast", "with_crew"} {
+		got, err := translateCatalogueDiscoverQuery("movie", url.Values{key: {"101"}, "page": {"2"}})
+		if err != nil || got.Get(key) != "101" {
+			t.Fatalf("filter lost: %v %v", got, err)
+		}
+		q, err := parseDiscoverQuery(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		where, args, err := buildDiscoverSQLWhere(q)
+		if err != nil || !strings.Contains(where, "person_id") || len(args) != 3 || args[1] != strings.TrimPrefix(key, "with_") || args[2] != int64(101) || q.Page != 2 {
+			t.Fatalf("bad predicate %s %v", where, args)
 		}
 	}
 }

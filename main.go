@@ -52,12 +52,16 @@ func newMux(s *server) *http.ServeMux {
 	}
 	var cold ColdSearchRepository
 	var discoverArchive DiscoverArchive
+	var credits *postgresDiscoverRepository
 	if s.pool != nil {
 		cold = newPostgresSearchRepository(s.pool)
-		discoverArchive = newPostgresDiscoverRepository(s.pool)
+		credits = newPostgresDiscoverRepository(s.pool)
+		discoverArchive = credits
 	}
 	discover := NewDiscoverHandler(meili, discoverArchive)
 	mux.Handle("GET /api/catalogue/discover/{kind}", NewCatalogueDiscoverHandler(discover))
+	mux.HandleFunc("GET /api/catalogue/person/{id}/tv_credits", credits.personCredits(true))
+	mux.HandleFunc("GET /api/catalogue/person/{id}/combined_credits", credits.personCredits(false))
 	mux.HandleFunc("GET /api/catalogue/{path...}", s.catalogueHandler)
 	mux.HandleFunc("GET /api/catalogue/omdb/{$}", s.catalogueRatingsHandler)
 	searchH := NewSearchHandlerWithLogger(meili, cold, newColdSearchRateGate(), s.searchLifecycle, s.log)

@@ -27,6 +27,8 @@ var discoverLanguagePattern = regexp.MustCompile(`^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{
 var discoverCountryPattern = regexp.MustCompile(`^[A-Z]{2}$`)
 
 type DiscoverQuery struct {
+	PersonID          int64
+	PersonRole        string
 	Type              string
 	KeywordName       string
 	OriginCountry     string
@@ -95,12 +97,17 @@ func (h *discoverHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		searchError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	query, err := parseDiscoverQuery(r.URL.Query())
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		searchError(w, http.StatusBadRequest, "invalid query")
+		return
+	}
+	query, err := parseDiscoverQuery(values)
 	if err != nil {
 		searchError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	useArchive := query.IncludeArchive || query.KeywordName != "" || query.Page > 5 || h.meili == nil ||
+	useArchive := query.PersonID != 0 || query.IncludeArchive || query.KeywordName != "" || query.Page > 5 || h.meili == nil ||
 		query.OriginCountry != "" || query.ProductionCountry != "" ||
 		len(query.Genres) > 0 || query.Sort == "popular" || query.Sort == "top_rated"
 	var result DiscoverResult
@@ -161,7 +168,7 @@ func (h *discoverHandler) LookupDiscoverDates(ctx context.Context, kind string, 
 
 func parseDiscoverQuery(values url.Values) (DiscoverQuery, error) {
 	allowed := map[string]bool{
-		"type": true, "media_type": true, "genres": true, "genre_mode": true, "year_from": true, "year_to": true,
+		"with_cast": true, "with_crew": true, "type": true, "media_type": true, "genres": true, "genre_mode": true, "year_from": true, "year_to": true,
 		"decade": true, "language": true, "min_imdb": true, "min_rt": true, "min_meta": true,
 		"sort": true, "page": true, "page_size": true, "include_archive": true,
 		"origin_country": true, "production_country": true, "keyword_name": true,
@@ -305,7 +312,26 @@ func parseDiscoverQuery(values url.Values) (DiscoverQuery, error) {
 	if int64(query.Page-1)*int64(query.PageSize) > math.MaxInt32 {
 		return query, errors.New("page offset is too large")
 	}
-	return query, nil
+	query.PersonRole, query.PersonID, err = discoverPerson(values, query.Type)
+	return query, err
+}
+
+func discoverPerson(values url.Values, kind string) (string, int64, error) {
+	for _, role := range []string{"cast", "crew"} {
+		ids, ok := values["with_"+role]
+		if !ok {
+			continue
+		}
+		if kind != "movie" || len(ids) != 1 || (values.Has("with_crew") && values.Has("with_cast")) {
+			return "", 0, errors.New("expected a single movie person filter")
+		}
+		id, err := strconv.ParseUint(ids[0], 10, 63)
+		if err != nil || id == 0 {
+			return "", 0, errors.New("invalid person id")
+		}
+		return role, int64(id), nil
+	}
+	return "", 0, nil
 }
 
 func discoverScalar(values url.Values, key string) (string, error) {
@@ -672,7 +698,17 @@ func (p *postgresDiscoverRepository) Discover(ctx context.Context, query Discove
 	if query.OriginCountry != "" || query.ProductionCountry != "" || query.KeywordName != "" {
 		from += " JOIN catalog.titles t ON t.kind=m.media_type AND t.tmdb_id=m.tmdb_id"
 	}
-	total, err := p.resolveTotal(ctx, from, where, args)
+	var total int64
+	if query.PersonID != 0 {
+		// Never reuse a count across credit snapshots. A known person may
+		// have no titles for this role, but unknown coverage is unavailable.
+		if err := p.requireCredits(ctx, query.PersonID); err != nil {
+			return DiscoverResult{}, err
+		}
+		err = p.pool.QueryRow(ctx, "SELECT count(*) FROM "+from+" WHERE "+where, args...).Scan(&total)
+	} else {
+		total, err = p.resolveTotal(ctx, from, where, args)
+	}
 	if err != nil {
 		return DiscoverResult{}, err
 	}
@@ -779,6 +815,10 @@ func buildDiscoverSQLWhere(query DiscoverQuery) (string, []any, error) {
 	}
 	if query.Type == "movie" || query.Type == "tv" {
 		add("m.media_type = $%d", query.Type)
+	}
+	if query.PersonID != 0 {
+		args = append(args, query.PersonRole, query.PersonID)
+		parts = append(parts, fmt.Sprintf("EXISTS (SELECT 1 FROM catalog.person_credits pc WHERE pc.media_type=m.media_type AND pc.title_id=m.tmdb_id AND pc.role=$%d AND pc.person_id=$%d)", len(args)-1, len(args)))
 	}
 	if query.OriginCountry != "" {
 		add("t.origin_countries @> $%d::text[]", []string{query.OriginCountry})
