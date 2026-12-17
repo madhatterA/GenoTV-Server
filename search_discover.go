@@ -27,25 +27,26 @@ var discoverLanguagePattern = regexp.MustCompile(`^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{
 var discoverCountryPattern = regexp.MustCompile(`^[A-Z]{2}$`)
 
 type DiscoverQuery struct {
-	PersonID          int64
-	PersonRole        string
-	Type              string
-	KeywordName       string
-	OriginCountry     string
-	ProductionCountry string
-	Genres            [][]string
-	GenreMode         string
-	YearFrom          int
-	YearTo            int
-	Decade            int
-	Language          string
-	MinIMDb           float64
-	MinRT             int
-	MinMeta           int
-	Sort              string
-	Page              int
-	PageSize          int
-	IncludeArchive    bool
+	PersonID                int64
+	PersonRole              string
+	Type                    string
+	KeywordName             string
+	OriginCountry           string
+	ProductionCountry       string
+	ProductionCountryLabels []string
+	Genres                  [][]string
+	GenreMode               string
+	YearFrom                int
+	YearTo                  int
+	Decade                  int
+	Language                string
+	MinIMDb                 float64
+	MinRT                   int
+	MinMeta                 int
+	Sort                    string
+	Page                    int
+	PageSize                int
+	IncludeArchive          bool
 }
 
 type DiscoverFacets struct {
@@ -108,7 +109,7 @@ func (h *discoverHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	useArchive := query.PersonID != 0 || query.IncludeArchive || query.KeywordName != "" || query.Page > 5 || h.meili == nil ||
-		query.OriginCountry != "" || query.ProductionCountry != "" ||
+		query.OriginCountry != "" || query.ProductionCountry != "" || len(query.ProductionCountryLabels) > 0 ||
 		len(query.Genres) > 0 || query.Sort == "popular" || query.Sort == "top_rated"
 	var result DiscoverResult
 	source := "meili"
@@ -219,11 +220,11 @@ func parseDiscoverQuery(values url.Values) (DiscoverQuery, error) {
 		if query.Type != "movie" {
 			return query, errors.New("production_country requires movie type")
 		}
-		label, ok := productionCountryLabels[query.ProductionCountry]
-		if !ok {
+		aliases, ok := productionCountryAliases[query.ProductionCountry]
+		if !ok || len(aliases) == 0 {
 			return query, errors.New("unsupported production_country")
 		}
-		query.ProductionCountry = label
+		query.ProductionCountryLabels = append([]string(nil), aliases...)
 	}
 	if query.OriginCountry != "" && query.ProductionCountry != "" {
 		return query, errors.New("use one country filter")
@@ -539,15 +540,16 @@ func (c *MeiliHTTPClient) Discover(ctx context.Context, query DiscoverQuery) (Di
 const maxDiscoverCountCacheEntries = 2048
 
 type postgresDiscoverRepository struct {
-	pool        *pgxpool.Pool
-	now         func() time.Time
-	workSem     chan struct{}
-	revMu       sync.Mutex
-	revChecked  bool
-	hasRevTable bool
-	countMu     sync.Mutex
-	cachedRev   int64
-	countCache  map[string]int64
+	pool                 *pgxpool.Pool
+	now                  func() time.Time
+	onPopularBucketQuery func(bucket int)
+	workSem              chan struct{}
+	revMu                sync.Mutex
+	revChecked           bool
+	hasRevTable          bool
+	countMu              sync.Mutex
+	cachedRev            int64
+	countCache           map[string]int64
 }
 
 func newPostgresDiscoverRepository(pool *pgxpool.Pool) *postgresDiscoverRepository {
@@ -695,7 +697,7 @@ func (p *postgresDiscoverRepository) Discover(ctx context.Context, query Discove
 	}
 	defer release()
 	from := "public.media_search_catalog m"
-	if query.OriginCountry != "" || query.ProductionCountry != "" || query.KeywordName != "" {
+	if query.OriginCountry != "" || query.ProductionCountry != "" || len(query.ProductionCountryLabels) > 0 || query.KeywordName != "" {
 		from += " JOIN catalog.titles t ON t.kind=m.media_type AND t.tmdb_id=m.tmdb_id"
 	}
 	var total int64
@@ -712,64 +714,139 @@ func (p *postgresDiscoverRepository) Discover(ctx context.Context, query Discove
 	if err != nil {
 		return DiscoverResult{}, err
 	}
-	const selectCols = `m.media_uid, m.media_type, m.tmdb_id, COALESCE(m.imdb_id,'') AS imdb_id, m.title, COALESCE(m.release_year,0) AS release_year, COALESCE(m.poster_path,'') AS poster_path, COALESCE(m.genres,'{}') AS genres, COALESCE(m.original_language,'') AS original_language, COALESCE(m.imdb_rating,0) AS imdb_rating, COALESCE(m.rt_score,0) AS rt_score, COALESCE(m.meta_score,0) AS meta_score, COALESCE(m.tmdb_rating,0) AS tmdb_rating, COALESCE(m.tmdb_votes,0) AS tmdb_votes, COALESCE(m.tmdb_popularity,0) AS tmdb_popularity, m.tmdb_popularity_observed_at, COALESCE(m.consensus_quality_score,0) AS consensus_quality_score, m.search_rank_score`
-	var sql string
-	var pageArgs []any
 	offset := (query.Page - 1) * query.PageSize
-	if query.Sort == "popular" {
-		cutoff := p.currentTime().UTC().Add(-discoverPopularityFreshnessWindow)
-		need := int64(query.Page) * int64(query.PageSize)
-		pageArgs = append(append([]any(nil), args...), cutoff, need, query.PageSize, offset)
-		cutoffPos, needPos, limitPos, offsetPos := len(args)+1, len(args)+2, len(args)+3, len(args)+4
-		sql = fmt.Sprintf(`SELECT media_uid, media_type, tmdb_id, imdb_id, title, release_year, poster_path, genres, original_language, imdb_rating, rt_score, meta_score, tmdb_rating, tmdb_votes, tmdb_popularity, tmdb_popularity_observed_at, consensus_quality_score, search_rank_score
-		FROM (
-			(SELECT 0 AS pop_bucket, m.tmdb_popularity AS raw_popularity, %s
-			 FROM %s WHERE %s
-			   AND m.tmdb_popularity IS NOT NULL AND m.tmdb_popularity_observed_at >= $%d
-			 ORDER BY m.tmdb_popularity DESC, m.media_uid ASC LIMIT $%d)
-			UNION ALL
-			(SELECT 1 AS pop_bucket, m.tmdb_popularity AS raw_popularity, %s
-			 FROM %s WHERE %s
-			   AND m.tmdb_popularity IS NOT NULL AND (m.tmdb_popularity > 0::real OR m.tmdb_popularity_observed_at IS NOT NULL)
-			   AND (m.tmdb_popularity_observed_at IS NULL OR m.tmdb_popularity_observed_at < $%d)
-			 ORDER BY m.tmdb_popularity DESC, m.media_uid ASC LIMIT $%d)
-			UNION ALL
-			(SELECT 2 AS pop_bucket, NULL::real AS raw_popularity, %s
-			 FROM %s WHERE %s
-			   AND (m.tmdb_popularity IS NULL OR (m.tmdb_popularity <= 0::real AND m.tmdb_popularity_observed_at IS NULL))
-			 ORDER BY m.media_uid ASC LIMIT $%d)
-		) ranked
-		ORDER BY pop_bucket ASC, raw_popularity DESC NULLS LAST, media_uid ASC
-		LIMIT $%d OFFSET $%d`,
-			selectCols, from, where, cutoffPos, needPos,
-			selectCols, from, where, cutoffPos, needPos,
-			selectCols, from, where, needPos,
-			limitPos, offsetPos)
-	} else {
-		orderBy := discoverSQLSort(query.Sort)
-		pageArgs = append(append([]any(nil), args...), query.PageSize, offset)
-		limitPos, offsetPos := len(args)+1, len(args)+2
-		sql = fmt.Sprintf(`SELECT %s
-		FROM %s WHERE %s ORDER BY %s, m.media_uid ASC LIMIT $%d OFFSET $%d`, selectCols, from, where, orderBy, limitPos, offsetPos)
+	if total == 0 || int64(offset) >= total {
+		return DiscoverResult{Items: []SearchHit{}, Total: total}, nil
 	}
+	const selectCols = `m.media_uid, m.media_type, m.tmdb_id, COALESCE(m.imdb_id,'') AS imdb_id, m.title, COALESCE(m.release_year,0) AS release_year, COALESCE(m.poster_path,'') AS poster_path, COALESCE(m.genres,'{}') AS genres, COALESCE(m.original_language,'') AS original_language, COALESCE(m.imdb_rating,0) AS imdb_rating, COALESCE(m.rt_score,0) AS rt_score, COALESCE(m.meta_score,0) AS meta_score, COALESCE(m.tmdb_rating,0) AS tmdb_rating, COALESCE(m.tmdb_votes,0) AS tmdb_votes, COALESCE(m.tmdb_popularity,0) AS tmdb_popularity, m.tmdb_popularity_observed_at, COALESCE(m.consensus_quality_score,0) AS consensus_quality_score, m.search_rank_score`
+	if query.Sort == "popular" {
+		items, err := p.discoverPopularPage(ctx, selectCols, from, where, args, query.PageSize, offset)
+		if err != nil {
+			return DiscoverResult{}, err
+		}
+		return DiscoverResult{Items: items, Total: total}, nil
+	}
+	orderBy := discoverSQLSort(query.Sort)
+	pageArgs := append(append([]any(nil), args...), query.PageSize, offset)
+	limitPos, offsetPos := len(args)+1, len(args)+2
+	sql := fmt.Sprintf(`SELECT %s
+		FROM %s WHERE %s ORDER BY %s, m.media_uid ASC LIMIT $%d OFFSET $%d`, selectCols, from, where, orderBy, limitPos, offsetPos)
 	rows, err := p.pool.Query(ctx, sql, pageArgs...)
 	if err != nil {
 		return DiscoverResult{}, err
 	}
 	defer rows.Close()
-	items := make([]SearchHit, 0, query.PageSize)
+	items, err := scanDiscoverHits(rows, query.PageSize)
+	if err != nil {
+		return DiscoverResult{}, err
+	}
+	return DiscoverResult{Items: items, Total: total}, nil
+}
+
+func (p *postgresDiscoverRepository) discoverPopularPage(
+	ctx context.Context,
+	selectCols, from, where string,
+	args []any,
+	limit, offset int,
+) ([]SearchHit, error) {
+	cutoff := p.currentTime().UTC().Add(-discoverPopularityFreshnessWindow)
+	type popularBucket struct {
+		index   int
+		cond    string
+		orderBy string
+		usesCut bool
+	}
+	buckets := []popularBucket{
+		{
+			index:   0,
+			cond:    "m.tmdb_popularity IS NOT NULL AND m.tmdb_popularity_observed_at >= $%d",
+			orderBy: "m.tmdb_popularity DESC, m.media_uid ASC",
+			usesCut: true,
+		},
+		{
+			index:   1,
+			cond:    "m.tmdb_popularity IS NOT NULL AND (m.tmdb_popularity > 0::real OR m.tmdb_popularity_observed_at IS NOT NULL) AND (m.tmdb_popularity_observed_at IS NULL OR m.tmdb_popularity_observed_at < $%d)",
+			orderBy: "m.tmdb_popularity DESC, m.media_uid ASC",
+			usesCut: true,
+		},
+		{
+			index:   2,
+			cond:    "(m.tmdb_popularity IS NULL OR (m.tmdb_popularity <= 0::real AND m.tmdb_popularity_observed_at IS NULL))",
+			orderBy: "m.media_uid ASC",
+			usesCut: false,
+		},
+	}
+
+	items := make([]SearchHit, 0, limit)
+	remaining := limit
+	skip := offset
+	for i, b := range buckets {
+		if remaining <= 0 {
+			break
+		}
+		if p.onPopularBucketQuery != nil {
+			p.onPopularBucketQuery(b.index)
+		}
+		bucketArgs := append([]any(nil), args...)
+		cond := b.cond
+		if b.usesCut {
+			bucketArgs = append(bucketArgs, cutoff)
+			cond = fmt.Sprintf(b.cond, len(bucketArgs))
+		}
+		queryArgs := append(append([]any(nil), bucketArgs...), remaining, skip)
+		limitPos, offsetPos := len(bucketArgs)+1, len(bucketArgs)+2
+		sql := fmt.Sprintf(
+			`SELECT %s FROM %s WHERE %s AND %s ORDER BY %s LIMIT $%d OFFSET $%d`,
+			selectCols, from, where, cond, b.orderBy, limitPos, offsetPos,
+		)
+		rows, err := p.pool.Query(ctx, sql, queryArgs...)
+		if err != nil {
+			return nil, err
+		}
+		batch, err := scanDiscoverHits(rows, remaining)
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, batch...)
+		if len(batch) >= remaining {
+			break
+		}
+		if len(batch) > 0 {
+			remaining -= len(batch)
+			skip = 0
+			continue
+		}
+		if skip > 0 && i < len(buckets)-1 {
+			var bucketCount int64
+			countSQL := fmt.Sprintf(`SELECT count(*) FROM %s WHERE %s AND %s`, from, where, cond)
+			if err := p.pool.QueryRow(ctx, countSQL, bucketArgs...).Scan(&bucketCount); err != nil {
+				return nil, err
+			}
+			if int64(skip) > bucketCount {
+				skip -= int(bucketCount)
+			} else {
+				skip = 0
+			}
+		}
+	}
+	return items, nil
+}
+
+func scanDiscoverHits(rows pgx.Rows, capHint int) ([]SearchHit, error) {
+	items := make([]SearchHit, 0, capHint)
 	for rows.Next() {
 		var hit SearchHit
 		if err := rows.Scan(&hit.ID, &hit.MediaType, &hit.TMDBID, &hit.IMDbID, &hit.Title, &hit.ReleaseYear, &hit.PosterPath, &hit.Genres, &hit.OriginalLanguage, &hit.IMDBRating, &hit.RTScore, &hit.MetaScore, &hit.TMDBRating, &hit.TMDBVotes, &hit.TMDBPopularity, &hit.TMDBPopularityObservedAt, &hit.ConsensusQualityScore, &hit.Score); err != nil {
-			return DiscoverResult{}, err
+			return nil, err
 		}
 		hit.Kind, hit.Tier = "media", "cold"
 		items = append(items, hit)
 	}
 	if err := rows.Err(); err != nil {
-		return DiscoverResult{}, err
+		return nil, err
 	}
-	return DiscoverResult{Items: items, Total: total}, nil
+	return items, nil
 }
 
 func (p *postgresDiscoverRepository) LookupDiscoverDates(ctx context.Context, kind string, ids []int64) (map[int64]string, error) {
@@ -821,10 +898,26 @@ func buildDiscoverSQLWhere(query DiscoverQuery) (string, []any, error) {
 		parts = append(parts, fmt.Sprintf("EXISTS (SELECT 1 FROM catalog.person_credits pc WHERE pc.media_type=m.media_type AND pc.title_id=m.tmdb_id AND pc.role=$%d AND pc.person_id=$%d)", len(args)-1, len(args)))
 	}
 	if query.OriginCountry != "" {
-		add("t.origin_countries @> $%d::text[]", []string{query.OriginCountry})
+		if query.Type == "tv" {
+			add("t.kind = 'tv' AND t.origin_countries @> $%d::text[]", []string{query.OriginCountry})
+		} else {
+			add("t.origin_countries @> $%d::text[]", []string{query.OriginCountry})
+		}
 	}
-	if query.ProductionCountry != "" {
-		add("t.production_countries @> $%d::text[]", []string{query.ProductionCountry})
+	if query.ProductionCountry != "" || len(query.ProductionCountryLabels) > 0 {
+		labels := query.ProductionCountryLabels
+		if len(labels) == 0 {
+			if aliases, ok := productionCountryAliases[query.ProductionCountry]; ok {
+				labels = aliases
+			} else {
+				labels = []string{query.ProductionCountry}
+			}
+		}
+		if query.Type == "movie" {
+			add("t.kind = 'movie' AND t.production_countries && $%d::text[]", labels)
+		} else {
+			add("t.production_countries && $%d::text[]", labels)
+		}
 	}
 	if query.KeywordName != "" {
 		add("t.keywords @> ARRAY[$%d]::text[]", query.KeywordName)

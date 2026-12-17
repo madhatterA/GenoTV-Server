@@ -38,7 +38,7 @@ func TestTMDBAuthoritativeMergeAndArtworkScope(t *testing.T) {
 	if err = tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !result.Changed || result.ArtworkRows != 2 {
+	if !result.Changed || result.ArtworkRows != 1 {
 		t.Fatalf("unexpected first result: %+v", result)
 	}
 	var title, original string
@@ -61,7 +61,7 @@ func TestTMDBAuthoritativeMergeAndArtworkScope(t *testing.T) {
 		t.Fatalf("full response was not retained: %v", err)
 	}
 	var artwork int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_artwork_paths WHERE entity_kind='movie' AND tmdb_id=42`).Scan(&artwork); err != nil || artwork != 2 {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_artwork_paths WHERE entity_kind='movie' AND tmdb_id=42`).Scan(&artwork); err != nil || artwork != 1 {
 		t.Fatalf("artwork count=%d err=%v", artwork, err)
 	}
 	// Exact replay is idempotent and an older source timestamp cannot roll back fields or artwork.
@@ -91,7 +91,7 @@ func TestTMDBAuthoritativeMergeAndArtworkScope(t *testing.T) {
 		t.Fatalf("expected stale rejection, got %v", err)
 	}
 	_ = tx.Rollback(ctx)
-	// A later response with an explicit empty image set clears alternatives in that scope; omitted overview/tagline remain unchanged.
+	// A later response with an explicit empty image set preserves canonical artwork; omitted overview/tagline remain unchanged.
 	later := []byte(`{"id":42,"title":"Fresh title","overview":null,"tagline":"","genres":[],"vote_average":0,"vote_count":0,"images":{"posters":[]}}`)
 	tx, err = pool.Begin(ctx)
 	if err != nil {
@@ -108,7 +108,7 @@ func TestTMDBAuthoritativeMergeAndArtworkScope(t *testing.T) {
 	if !updated.Changed {
 		t.Fatalf("newer title was not applied: %+v", updated)
 	}
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_artwork_paths WHERE entity_kind='movie' AND tmdb_id=42`).Scan(&artwork); err != nil || artwork != 2 {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_artwork_paths WHERE entity_kind='movie' AND tmdb_id=42`).Scan(&artwork); err != nil || artwork != 1 {
 		t.Fatalf("empty image scope removed saved artwork: %d %v", artwork, err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT title,overview,tagline,tmdb_rating,tmdb_votes,genres FROM catalog.titles WHERE kind='movie' AND tmdb_id=42`).Scan(&title, &overview, &tagline, &rating, &votes, &genres); err != nil {
@@ -117,9 +117,13 @@ func TestTMDBAuthoritativeMergeAndArtworkScope(t *testing.T) {
 	if title != "Fresh title" || overview == nil || *overview != "old overview" || tagline == nil || *tagline != "keep tagline" || rating != 0 || votes != 0 || len(genres) != 1 || genres[0] != "Drama" {
 		t.Fatalf("empty provider values were not preserved or zero values were rejected: %q %v %v %v %d %v", title, overview, tagline, rating, votes, genres)
 	}
-	var observedOverview json.RawMessage
-	if err := pool.QueryRow(ctx, `SELECT value FROM catalog.tmdb_authoritative_field_state WHERE entity_kind='movie' AND tmdb_id=42 AND field_name='overview' AND scope_key=''`).Scan(&observedOverview); err != nil || string(observedOverview) != "null" {
-		t.Fatalf("raw provider null was not retained for audit: %s %v", observedOverview, err)
+	var scalarFieldState int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_authoritative_field_state WHERE entity_kind='movie' AND tmdb_id=42`).Scan(&scalarFieldState); err != nil || scalarFieldState != 0 {
+		t.Fatalf("expected 0 scalar field_state rows, got %d err=%v", scalarFieldState, err)
+	}
+	var obsCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_authoritative_observations`).Scan(&obsCount); err != nil || obsCount != 0 {
+		t.Fatalf("expected 0 authoritative observation rows, got %d err=%v", obsCount, err)
 	}
 }
 
@@ -160,14 +164,18 @@ INSERT INTO catalog.titles(kind,tmdb_id,title,runtime,genres,adult,imdb_id,imdb_
 	if title != "Keep title" || runtime == nil || *runtime != 42 || len(genres) != 1 || genres[0] != "Drama" || adult || imdb == nil || *imdb != "tt1234567" || source == nil || *source != "trusted_import" || !verified || tvdb == nil || *tvdb != 700 {
 		t.Fatalf("empty response erased canonical values or false was rejected: title=%q runtime=%v genres=%v adult=%v imdb=%v source=%v verified=%v tvdb=%v", title, runtime, genres, adult, imdb, source, verified, tvdb)
 	}
-	var rawRuntime, rawGenres, rawIMDb, rawTVDB json.RawMessage
-	for field, target := range map[string]*json.RawMessage{"runtime": &rawRuntime, "genres": &rawGenres, "imdb_id": &rawIMDb, "tvdb_id": &rawTVDB} {
+	var rawIMDb, rawTVDB json.RawMessage
+	for field, target := range map[string]*json.RawMessage{"imdb_id": &rawIMDb, "tvdb_id": &rawTVDB} {
 		if err := pool.QueryRow(ctx, `SELECT value FROM catalog.tmdb_authoritative_field_state WHERE entity_kind='tv' AND tmdb_id=77 AND field_name=$1 AND scope_key=''`, field).Scan(target); err != nil {
 			t.Fatalf("missing raw field state %s: %v", field, err)
 		}
 	}
-	if string(rawRuntime) != "null" || string(rawGenres) != "[]" || string(rawIMDb) != "null" || string(rawTVDB) != "null" {
-		t.Fatalf("raw provider values not retained: runtime=%s genres=%s imdb=%s tvdb=%s", rawRuntime, rawGenres, rawIMDb, rawTVDB)
+	if string(rawIMDb) != "null" || string(rawTVDB) != "null" {
+		t.Fatalf("raw provider identity values not retained: imdb=%s tvdb=%s", rawIMDb, rawTVDB)
+	}
+	var fieldStateCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_authoritative_field_state WHERE entity_kind='tv' AND tmdb_id=77`).Scan(&fieldStateCount); err != nil || fieldStateCount != 2 {
+		t.Fatalf("expected only imdb_id/tvdb_id in field_state, got %d err=%v", fieldStateCount, err)
 	}
 }
 
@@ -178,7 +186,7 @@ func TestTMDBLiveResponseHandoffReplaysWithoutAnotherFetch(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog;
-DROP TABLE IF EXISTS catalog.titles, catalog.ratings, catalog.alt_titles, catalog.episodes, catalog.reviewed_identity_rejections;
+DROP TABLE IF EXISTS catalog.titles, catalog.imdb_only_titles, catalog.ratings, catalog.alt_titles, catalog.episodes, catalog.reviewed_identity_rejections, public.media_search_catalog;
 CREATE TABLE catalog.titles(kind text,tmdb_id int,title text,original_title text,overview text,tagline text,genres text[],tmdb_rating real,tmdb_votes int,popularity real,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id));
 INSERT INTO catalog.titles(kind,tmdb_id,title) VALUES('movie',42,'old');`)
 	if err != nil {
@@ -206,35 +214,29 @@ INSERT INTO catalog.titles(kind,tmdb_id,title) VALUES('movie',42,'old');`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.enqueueTMDBAuthoritativeResponse(ctx, "movie/42", q, response); err != nil {
-		t.Fatal(err)
-	}
 	replay, err := s.fetchSingle(ctx, key, "movie/42", q, "movie", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.enqueueTMDBAuthoritativeResponse(ctx, "movie/42", q, replay); err != nil {
-		t.Fatal(err)
-	}
-	if upstreamCalls != 1 || !replay.fetchedAt.Equal(response.fetchedAt) {
+	if upstreamCalls != 1 || replay.fetchedAt.Sub(response.fetchedAt).Abs() > time.Millisecond {
 		t.Fatalf("cache replay calls=%d first=%v replay=%v", upstreamCalls, response.fetchedAt, replay.fetchedAt)
 	}
-	var queued int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_authoritative_response_queue WHERE status='pending'`).Scan(&queued); err != nil || queued != 1 {
-		t.Fatalf("pending handoffs=%d err=%v", queued, err)
+	var respCacheCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM responses`).Scan(&respCacheCount); err != nil || respCacheCount != 0 {
+		t.Fatalf("authoritative response duplicated into public.responses: count=%d err=%v", respCacheCount, err)
+	}
+	// Enqueuing the same response and processing it should delete the queue row cleanly.
+	if err := s.enqueueTMDBAuthoritativeResponse(ctx, "movie/42", q, response); err != nil {
+		t.Fatal(err)
 	}
 	s.processTMDBAuthoritativeResponse(ctx)
-	var title, status string
+	var title string
 	if err := pool.QueryRow(ctx, `SELECT title FROM catalog.titles WHERE kind='movie' AND tmdb_id=42`).Scan(&title); err != nil || title != "Updated" {
-		var lastErr *string
-		_ = pool.QueryRow(ctx, `SELECT last_error FROM catalog.tmdb_authoritative_response_queue`).Scan(&lastErr)
-		if lastErr == nil {
-			t.Fatalf("authoritative merge title=%q err=%v handoff_error=<nil>", title, err)
-		}
-		t.Fatalf("authoritative merge title=%q err=%v handoff_error=%s", title, err, *lastErr)
+		t.Fatalf("authoritative merge title=%q err=%v", title, err)
 	}
-	if err := pool.QueryRow(ctx, `SELECT status FROM catalog.tmdb_authoritative_response_queue`).Scan(&status); err != nil || status != "done" {
-		t.Fatalf("handoff status=%q err=%v", status, err)
+	var remaining int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_authoritative_response_queue`).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("expected response queue row deleted after apply, got %d err=%v", remaining, err)
 	}
 	strictRequest := httptest.NewRequest(http.MethodGet, "/api/catalogue/movie/42?language=en-US&append_to_response=images", nil)
 	strictRequest.SetPathValue("path", "movie/42")
@@ -455,7 +457,7 @@ func TestTMDBLiveMissHandsOffFullBodyBeforeStrictFiltering(t *testing.T) {
 	if err := migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog; DROP TABLE IF EXISTS catalog.titles, catalog.ratings, catalog.alt_titles, catalog.episodes, catalog.reviewed_identity_rejections; CREATE TABLE catalog.titles(kind text,tmdb_id int,title text,imdb_id text,imdb_id_source text,imdb_verified boolean DEFAULT false,tvdb_id int,original_title text,overview text,tagline text,homepage text,runtime int,genres text[],keywords text[],tmdb_rating real,tmdb_votes int,popularity real,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id)); CREATE TABLE catalog.imdb_only_titles(imdb_id text,kind text,imdb_type text); CREATE TABLE catalog.reviewed_identity_rejections(kind text,tmdb_id int,rejected_imdb_id text); INSERT INTO catalog.titles(kind,tmdb_id,title,overview,homepage,runtime,genres) VALUES('movie',42,'old','Saved overview','https://saved.example/',99,'{Drama}');`); err != nil {
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog; DROP TABLE IF EXISTS catalog.titles, catalog.imdb_only_titles, catalog.ratings, catalog.alt_titles, catalog.episodes, catalog.reviewed_identity_rejections, public.media_search_catalog; CREATE TABLE catalog.titles(kind text,tmdb_id int,title text,imdb_id text,imdb_id_source text,imdb_verified boolean DEFAULT false,tvdb_id int,original_title text,overview text,tagline text,homepage text,runtime int,genres text[],keywords text[],tmdb_rating real,tmdb_votes int,popularity real,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id)); CREATE TABLE catalog.imdb_only_titles(imdb_id text,kind text,imdb_type text); CREATE TABLE catalog.reviewed_identity_rejections(kind text,tmdb_id int,rejected_imdb_id text); INSERT INTO catalog.titles(kind,tmdb_id,title,overview,homepage,runtime,genres) VALUES('movie',42,'old','Saved overview','https://saved.example/',99,'{Drama}');`); err != nil {
 		t.Fatal(err)
 	}
 	calls := 0
@@ -485,20 +487,16 @@ func TestTMDBLiveMissHandsOffFullBodyBeforeStrictFiltering(t *testing.T) {
 		}
 	}
 	var pending int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_authoritative_response_queue WHERE status='pending'`).Scan(&pending); err != nil || pending != 1 {
-		t.Fatalf("pending raw handoff=%d err=%v", pending, err)
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_authoritative_response_queue`).Scan(&pending); err != nil || pending != 0 {
+		t.Fatalf("expected direct authoritative store with 0 queued rows, got %d err=%v", pending, err)
 	}
-	s.processTMDBAuthoritativeResponse(ctx)
+	var respCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM responses`).Scan(&respCount); err != nil || respCount != 0 {
+		t.Fatalf("expected 0 rows in public.responses for authoritative /3/* hit, got %d err=%v", respCount, err)
+	}
 	var stored map[string]any
 	if err := pool.QueryRow(ctx, `SELECT response FROM catalog.tmdb_authoritative_records WHERE entity_kind='movie' AND tmdb_id=42`).Scan(&stored); err != nil {
-		var status string
-		var lastError *string
-		_ = pool.QueryRow(ctx, `SELECT status,last_error FROM catalog.tmdb_authoritative_response_queue`).Scan(&status, &lastError)
-		message := ""
-		if lastError != nil {
-			message = *lastError
-		}
-		t.Fatalf("durable record error=%v queue=%s handoff_error=%s", err, status, message)
+		t.Fatalf("durable record error=%v", err)
 	}
 	for _, field := range []string{"external_ids", "credits", "keywords"} {
 		if _, ok := stored[field]; !ok {
@@ -561,13 +559,13 @@ func TestTMDBSeasonArtworkExtractionUsesTypedParentAndEpisodeScopes(t *testing.T
 					episodeStills++
 				}
 			case "person":
-				if group.TMDBID == 77 && path.Path == "/person.jpg" && strings.Contains(group.SourceScope, "episodes.1.") {
+				if group.TMDBID == 77 && path.Path == "/person.jpg" && group.SourceScope == "" && path.Preferred {
 					personProfiles++
 				}
 			}
 		}
 	}
-	if seasonPosters != 1 || episodeStills != 2 || personProfiles != 2 {
+	if seasonPosters != 1 || episodeStills != 2 || personProfiles != 1 {
 		t.Fatalf("unexpected paths: season=%d episodes=%d profiles=%d", seasonPosters, episodeStills, personProfiles)
 	}
 }
@@ -838,7 +836,7 @@ func TestTMDBStrictSupersetReadPreservesLocaleAndZeroUpstream(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog;
-DROP TABLE IF EXISTS catalog.titles, catalog.ratings, catalog.alt_titles, catalog.episodes, catalog.reviewed_identity_rejections;
+DROP TABLE IF EXISTS catalog.titles, catalog.imdb_only_titles, catalog.ratings, catalog.alt_titles, catalog.episodes, catalog.reviewed_identity_rejections, public.media_search_catalog;
 CREATE TABLE catalog.titles(kind text,tmdb_id int,imdb_id text,imdb_id_source text,imdb_verified boolean DEFAULT false,tvdb_id int,title text,original_title text,original_language text,overview text,tagline text,status text,type text,release_date date,last_air_date date,year int,runtime int,number_of_seasons int,number_of_episodes int,in_production boolean,adult boolean,genres text[],keywords text[],production_companies text[],production_countries text[],origin_countries text[] NOT NULL DEFAULT '{}',spoken_languages text[],networks text[],created_by text[],directors text[],writers text[],cast_names text[],homepage text,budget bigint,revenue bigint,popularity real,tmdb_rating real,tmdb_votes int,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id));
 CREATE TABLE catalog.imdb_only_titles(imdb_id text,kind text,imdb_type text);
 CREATE TABLE catalog.ratings(imdb_id text,imdb_rating real,imdb_votes int);
@@ -1016,7 +1014,7 @@ func TestTMDBVerifiedAndManualIdentityPreservedAcrossStaleAndConflictingResponse
 		t.Fatal(err)
 	}
 	_, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog;
-DROP TABLE IF EXISTS catalog.titles, catalog.ratings, catalog.alt_titles, catalog.episodes, catalog.reviewed_identity_rejections;
+DROP TABLE IF EXISTS catalog.titles, catalog.imdb_only_titles, catalog.ratings, catalog.alt_titles, catalog.episodes, catalog.reviewed_identity_rejections, public.media_search_catalog;
 CREATE TABLE catalog.titles(kind text,tmdb_id int,imdb_id text,imdb_id_source text,imdb_verified boolean DEFAULT false,tvdb_id int,title text,tmdb_rating real,tmdb_votes int,popularity real,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id));
 CREATE TABLE catalog.imdb_only_titles(imdb_id text,kind text,imdb_type text);
 CREATE TABLE catalog.reviewed_identity_rejections(kind text,tmdb_id int,rejected_imdb_id text,delta_id text,group_id text,reason text,PRIMARY KEY(kind,tmdb_id,rejected_imdb_id));
@@ -1310,5 +1308,120 @@ VALUES ('movie_501','movie',501,'tt5000001','Fresh Film','Fresh Film',2024,6.0,1
 	}
 	if err := pool.QueryRow(ctx, `SELECT public.phase4_ack_media_sync('movie_501', $1)`, updated2).Scan(&ack); err != nil || ack {
 		t.Fatalf("duplicate replay ack must return false, got %v err=%v", ack, err)
+	}
+}
+
+func TestLeanAuthoritativeStorageRedesign(t *testing.T) {
+	pool := startTempPG(t)
+	ctx := context.Background()
+	if err := migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	setup := `CREATE SCHEMA IF NOT EXISTS catalog;
+DROP TABLE IF EXISTS catalog.titles, catalog.imdb_only_titles, catalog.ratings, catalog.alt_titles, catalog.episodes, catalog.reviewed_identity_rejections, public.media_search_catalog;
+CREATE TABLE catalog.titles(kind text,tmdb_id int,imdb_id text,imdb_id_source text,imdb_verified boolean DEFAULT false,tvdb_id int,title text,original_title text,original_language text,overview text,tagline text,status text,type text,release_date date,last_air_date date,year int,runtime int,number_of_seasons int,number_of_episodes int,in_production boolean,adult boolean,genres text[],keywords text[],production_companies text[],production_countries text[],origin_countries text[] NOT NULL DEFAULT '{}',spoken_languages text[],networks text[],created_by text[],directors text[],writers text[],cast_names text[],homepage text,budget bigint,revenue bigint,popularity real,tmdb_rating real,tmdb_votes int,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id));
+CREATE TABLE catalog.imdb_only_titles(imdb_id text,kind text,imdb_type text);
+CREATE TABLE catalog.reviewed_identity_rejections(kind text,tmdb_id int,rejected_imdb_id text);
+CREATE TABLE catalog.ratings(imdb_id text,imdb_rating real,imdb_votes int);
+CREATE TABLE catalog.alt_titles(imdb_id text,title text,ordering int);
+CREATE TABLE public.media_search_catalog(media_uid text PRIMARY KEY,media_type text,tmdb_id int,imdb_id text,title text,imdb_rating real,imdb_votes int NOT NULL DEFAULT 0,alt_titles text[] NOT NULL DEFAULT '{}',tmdb_rating real,tmdb_votes int NOT NULL DEFAULT 0,tmdb_popularity real NOT NULL DEFAULT 0,updated_at timestamptz NOT NULL DEFAULT now());
+INSERT INTO catalog.titles(kind,tmdb_id,title) VALUES('movie',550,'Fight Club'),('movie',551,'Second Movie');
+INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,title) VALUES('movie_550','movie',550,'Fight Club'),('movie_551','movie',551,'Second Movie');
+INSERT INTO tmdb_catalogue_queue(media_type,tmdb_id,priority,due_at) VALUES('movie',550,10,now()),('movie',551,10,now());`
+	if _, err := pool.Exec(ctx, setup); err != nil {
+		t.Fatal(err)
+	}
+	upstreamCalls := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls++
+		switch r.URL.Path {
+		case "/movie/550":
+			_, _ = w.Write([]byte(`{"id":550,"title":"Fight Club","original_title":"Fight Club","overview":"An insomniac office worker.","vote_average":8.4,"vote_count":28000,"popularity":75.2,"poster_path":"/p550.jpg","backdrop_path":"/b550.jpg","external_ids":{"imdb_id":"tt0137523"},"production_companies":[{"id":508,"name":"Regency","logo_path":"/co508.png"}],"credits":{"cast":[{"id":287,"name":"Brad Pitt","profile_path":"/brad.jpg"}]},"images":{"posters":[{"file_path":"/p550.jpg"},{"file_path":"/p550_alt.jpg"}],"backdrops":[{"file_path":"/b550.jpg"},{"file_path":"/b550_alt.jpg"}]}}`))
+		case "/movie/551":
+			_, _ = w.Write([]byte(`{"id":551,"title":"Second Movie","original_title":"Second Movie","overview":"Shares cast and company.","vote_average":7.1,"vote_count":500,"popularity":12.0,"poster_path":"/p551.jpg","external_ids":{"imdb_id":"tt0137524"},"production_companies":[{"id":508,"name":"Regency","logo_path":"/co508.png"}],"credits":{"cast":[{"id":287,"name":"Brad Pitt","profile_path":"/brad.jpg"}]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	t.Setenv("POPULATION", "on")
+	t.Setenv("TMDB_CATALOGUE_SCHEDULING", "on")
+	t.Setenv("TMDB_CATALOGUE_RECONCILIATION", "on")
+	t.Setenv("TMDB_CATALOGUE_WRITES", "on")
+	s := &server{pool: pool, store: newPGStore(pool), tmdb: newTmdbClient("", upstream.URL, discardLogger(), pool), log: discardLogger(), hits: newHitMap(), limits: newClientLimits()}
+
+	// 1. Run continuous population for both movies.
+	batch, err := s.claimTMDBCatalogue(ctx, 10)
+	if err != nil || len(batch) != 2 {
+		t.Fatalf("claim batch=%d err=%v", len(batch), err)
+	}
+	for _, w := range batch {
+		if err := s.processTMDBCatalogue(ctx, w); err != nil {
+			t.Fatalf("processTMDBCatalogue(%d): %v", w.id, err)
+		}
+	}
+
+	// Verify zero dual-writes to responses, catalogue_observations, authoritative_observations, response_queue.
+	for table, query := range map[string]string{
+		"responses":                        `SELECT count(*) FROM responses`,
+		"tmdb_catalogue_observations":      `SELECT count(*) FROM tmdb_catalogue_observations`,
+		"tmdb_authoritative_observations":  `SELECT count(*) FROM catalog.tmdb_authoritative_observations`,
+		"tmdb_authoritative_response_queue": `SELECT count(*) FROM catalog.tmdb_authoritative_response_queue`,
+	} {
+		var n int
+		if err := pool.QueryRow(ctx, query).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("expected 0 rows in %s, got %d err=%v", table, n, err)
+		}
+	}
+	var authRecords int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_authoritative_records WHERE entity_kind='movie'`).Scan(&authRecords); err != nil || authRecords != 2 {
+		t.Fatalf("expected 2 authoritative records, got %d err=%v", authRecords, err)
+	}
+
+	// 2. Verify field_state contains ONLY imdb_id/tvdb_id (no scalar fields).
+	var nonIdentityFields int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_authoritative_field_state WHERE field_name NOT IN ('imdb_id','tvdb_id')`).Scan(&nonIdentityFields); err != nil || nonIdentityFields != 0 {
+		t.Fatalf("expected 0 non-identity field_state rows, got %d err=%v", nonIdentityFields, err)
+	}
+	var identityFields int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_authoritative_field_state WHERE field_name='imdb_id'`).Scan(&identityFields); err != nil || identityFields != 2 {
+		t.Fatalf("expected 2 imdb_id field_state rows, got %d err=%v", identityFields, err)
+	}
+
+	// 3. Verify artwork_paths deduplicates shared person & company across titles and skips gallery duplicates.
+	var bradRows, companyRows, movie550PosterRows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_artwork_paths WHERE entity_kind='person' AND tmdb_id=287`).Scan(&bradRows); err != nil || bradRows != 1 {
+		t.Fatalf("expected 1 deduplicated person artwork row, got %d err=%v", bradRows, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_artwork_paths WHERE entity_kind='company' AND tmdb_id=508`).Scan(&companyRows); err != nil || companyRows != 1 {
+		t.Fatalf("expected 1 deduplicated company artwork row, got %d err=%v", companyRows, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_artwork_paths WHERE entity_kind='movie' AND tmdb_id=550 AND role='poster'`).Scan(&movie550PosterRows); err != nil || movie550PosterRows != 1 {
+		t.Fatalf("expected 1 preferred poster row for movie 550, got %d err=%v", movie550PosterRows, err)
+	}
+
+	// 4. Verify stale response queue row is deleted (NOT marked 'review').
+	if _, err := pool.Exec(ctx, `INSERT INTO catalog.tmdb_authoritative_response_queue(entity_kind,tmdb_id,season_number,episode_number,endpoint,locale,scope_key,fetched_at,response)
+VALUES('movie',550,-1,-1,'movie','en-US','append_to_response=external_ids%2Ccredits%2Ckeywords%2Cimages',now()-interval '1 hour','{"id":550,"title":"Stale"}'::jsonb)`); err != nil {
+		t.Fatal(err)
+	}
+	s.processTMDBAuthoritativeResponse(ctx)
+	var queueTotal int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_authoritative_response_queue`).Scan(&queueTotal); err != nil || queueTotal != 0 {
+		t.Fatalf("expected stale queue row deleted, got %d err=%v", queueTotal, err)
+	}
+
+	// 5. Verify /3/movie/550 serves from catalog.tmdb_authoritative_records without upstream call or public.responses write.
+	beforeCalls := upstreamCalls
+	req := httptest.NewRequest(http.MethodGet, "/3/movie/550?language=en-US", nil)
+	req.SetPathValue("path", "movie/550")
+	rec := httptest.NewRecorder()
+	s.tmdbHandler(rec, req)
+	if rec.Code != http.StatusOK || upstreamCalls != beforeCalls {
+		t.Fatalf("/3/movie/550 status=%d calls_before=%d calls_after=%d body=%s", rec.Code, beforeCalls, upstreamCalls, rec.Body.String())
+	}
+	var respCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM responses`).Scan(&respCount); err != nil || respCount != 0 {
+		t.Fatalf("expected 0 rows in responses after /3/movie/550 hit, got %d err=%v", respCount, err)
 	}
 }

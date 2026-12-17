@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -597,6 +598,243 @@ func assertIDsEqual(t *testing.T, label string, got, want []int64) {
 	for i := range want {
 		if got[i] != want[i] {
 			t.Fatalf("%s: got %v, want %v", label, got, want)
+		}
+	}
+}
+
+func TestDiscoverCountryAliasesSQLAndAll36Codes(t *testing.T) {
+	if len(productionCountryAliases) != 36 {
+		t.Fatalf("expected 36 countries, got %d", len(productionCountryAliases))
+	}
+	for code, wantLabels := range productionCountryAliases {
+		mq, err := parseDiscoverQuery(url.Values{"type": {"movie"}, "production_country": {code}})
+		if err != nil {
+			t.Fatalf("movie parse %s: %v", code, err)
+		}
+		if mq.ProductionCountry != code {
+			t.Fatalf("movie %s canonical ProductionCountry = %q, want %q", code, mq.ProductionCountry, code)
+		}
+		where, args, err := buildDiscoverSQLWhere(mq)
+		if err != nil {
+			t.Fatalf("movie where %s: %v", code, err)
+		}
+		if !strings.Contains(where, "t.kind = 'movie' AND t.production_countries && $2::text[]") {
+			t.Fatalf("movie where %s = %q, want GIN overlap predicate", code, where)
+		}
+		gotLabels, ok := args[1].([]string)
+		if !ok || len(gotLabels) != len(wantLabels) {
+			t.Fatalf("movie args[1] for %s = %#v, want %#v", code, args[1], wantLabels)
+		}
+
+		tq, err := parseDiscoverQuery(url.Values{"type": {"tv"}, "origin_country": {code}})
+		if err != nil {
+			t.Fatalf("tv parse %s: %v", code, err)
+		}
+		tWhere, tArgs, err := buildDiscoverSQLWhere(tq)
+		if err != nil {
+			t.Fatalf("tv where %s: %v", code, err)
+		}
+		if !strings.Contains(tWhere, "t.kind = 'tv' AND t.origin_countries @> $2::text[]") {
+			t.Fatalf("tv where %s = %q, want GIN containment predicate", code, tWhere)
+		}
+		gotTV, ok := tArgs[1].([]string)
+		if !ok || len(gotTV) != 1 || gotTV[0] != code {
+			t.Fatalf("tv args[1] for %s = %#v, want [%s]", code, tArgs[1], code)
+		}
+	}
+}
+
+func TestDiscoverCountryMultiAliasMatchingIndexesAndPopularBucketShortCircuit(t *testing.T) {
+	pool := discoverFixture(t)
+	ctx := context.Background()
+
+	// Verify migration 016 created both partial GIN country indexes.
+	for _, idxName := range []string{
+		"idx_titles_movie_production_countries_gin",
+		"idx_titles_tv_origin_countries_gin",
+	} {
+		var exists bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_indexes
+			WHERE schemaname = 'catalog' AND tablename = 'titles' AND indexname = $1
+		)`, idxName).Scan(&exists); err != nil || !exists {
+			t.Fatalf("expected index %s to exist: exists=%v err=%v", idxName, exists, err)
+		}
+	}
+
+	frozenNow := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	fresh := frozenNow.Add(-1 * time.Hour)
+	stale := frozenNow.Add(-72 * time.Hour)
+	f := func(v float64) *float64 { return &v }
+	ts := func(v time.Time) *time.Time { return &v }
+
+	insertTitle := func(kind string, id int, prodCountries, origCountries []string, pop *float64, obsAt *time.Time) {
+		t.Helper()
+		if prodCountries == nil {
+			prodCountries = []string{}
+		}
+		if origCountries == nil {
+			origCountries = []string{}
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO catalog.titles(kind, tmdb_id, production_countries, origin_countries, popularity, tmdb_api_fetched_at)
+			VALUES($1,$2,$3,$4,$5,$6)`, kind, id, prodCountries, origCountries, pop, obsAt); err != nil {
+			t.Fatal(err)
+		}
+		uid := kind + "_" + strconv.Itoa(id)
+		if _, err := pool.Exec(ctx, `INSERT INTO public.media_search_catalog
+			(media_uid, media_type, tmdb_id, title, genres, tmdb_popularity, tmdb_popularity_observed_at)
+			VALUES($1, $2, $3, $1, ARRAY['Drama'], $4, $5)`,
+			uid, kind, id, pop, obsAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Seed multi-alias movie entries for KR, US, FR, AR, IR, GB, RU, TW, HK, TR.
+	insertTitle("movie", 101, []string{"South Korea"}, nil, f(500), ts(fresh))
+	insertTitle("movie", 102, []string{"Republic of Korea"}, nil, f(400), ts(fresh))
+	insertTitle("movie", 103, []string{"Korea, Republic of"}, nil, f(300), ts(fresh))
+	insertTitle("movie", 104, []string{"KR"}, nil, f(200), ts(fresh))
+	insertTitle("movie", 105, []string{"Republic of Korea"}, nil, f(100), ts(fresh))
+	insertTitle("movie", 106, []string{"South Korea"}, nil, f(900), ts(stale))
+	insertTitle("movie", 107, []string{"KR"}, nil, f(800), ts(stale))
+	insertTitle("movie", 108, []string{"South Korea"}, nil, f(700), ts(stale))
+	insertTitle("movie", 109, []string{"South Korea"}, nil, nil, nil)
+	insertTitle("movie", 110, []string{"KR"}, nil, nil, nil)
+
+	insertTitle("movie", 201, []string{"United States of America"}, nil, f(600), ts(fresh))
+	insertTitle("movie", 202, []string{"United States"}, nil, f(500), ts(fresh))
+	insertTitle("movie", 203, []string{"USA"}, nil, f(400), ts(fresh))
+	insertTitle("movie", 204, []string{"US"}, nil, f(300), ts(fresh))
+
+	insertTitle("movie", 301, []string{"France"}, nil, f(350), ts(stale))
+	insertTitle("movie", 302, []string{"FR"}, nil, f(250), ts(stale))
+	insertTitle("movie", 303, []string{"FR"}, nil, nil, nil)
+
+	insertTitle("movie", 401, []string{"Argentina"}, nil, f(200), ts(fresh))
+	insertTitle("movie", 402, []string{"AR"}, nil, f(150), ts(fresh))
+
+	insertTitle("movie", 501, []string{"Iran"}, nil, f(300), ts(fresh))
+	insertTitle("movie", 502, []string{"Iran, Islamic Republic of"}, nil, f(250), ts(fresh))
+	insertTitle("movie", 503, []string{"IR"}, nil, f(200), ts(fresh))
+
+	// Seed TV entries with origin_countries.
+	insertTitle("tv", 601, nil, []string{"KR"}, f(900), ts(fresh))
+	insertTitle("tv", 602, nil, []string{"FR"}, f(800), ts(fresh))
+	insertTitle("tv", 603, nil, []string{"AR"}, f(700), ts(fresh))
+	insertTitle("tv", 604, nil, []string{"IR"}, f(600), ts(fresh))
+	insertTitle("tv", 605, nil, []string{"US"}, f(500), ts(fresh))
+
+	repo := newPostgresDiscoverRepository(pool)
+	repo.now = func() time.Time { return frozenNow }
+
+	var queriedBuckets []int
+	repo.onPopularBucketQuery = func(bucket int) {
+		queriedBuckets = append(queriedBuckets, bucket)
+	}
+
+	runMovieCountry := func(code string, page, pageSize int) (DiscoverResult, []int) {
+		t.Helper()
+		queriedBuckets = nil
+		q, err := parseDiscoverQuery(url.Values{
+			"type":               {"movie"},
+			"production_country": {code},
+			"sort":               {"popular"},
+			"page":               {strconv.Itoa(page)},
+			"page_size":          {strconv.Itoa(pageSize)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := repo.Discover(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res, append([]int(nil), queriedBuckets...)
+	}
+
+	idsOf := func(items []SearchHit) []int64 {
+		out := make([]int64, len(items))
+		for i, item := range items {
+			out[i] = item.TMDBID
+		}
+		return out
+	}
+
+	// 1. US matches all 4 alias forms; page 1 (size 4) fills from Bucket 0 alone -> Buckets 1 & 2 NEVER run!
+	usRes, usBuckets := runMovieCountry("US", 1, 4)
+	if usRes.Total != 4 {
+		t.Fatalf("US total = %d, want 4", usRes.Total)
+	}
+	assertIDsEqual(t, "US aliases", idsOf(usRes.Items), []int64{201, 202, 203, 204})
+	if len(usBuckets) != 1 || usBuckets[0] != 0 {
+		t.Fatalf("US page 1 should short-circuit after bucket 0, got buckets %v", usBuckets)
+	}
+
+	// 2. KR matches all 10 titles across all 4 aliases and short-circuits buckets accurately across pages:
+	// Bucket 0 (fresh): 101, 102, 103, 104, 105
+	// Bucket 1 (stale): 106, 107, 108
+	// Bucket 2 (missing): 109, 110
+	krP1, b1 := runMovieCountry("KR", 1, 4)
+	if krP1.Total != 10 {
+		t.Fatalf("KR total = %d, want 10", krP1.Total)
+	}
+	assertIDsEqual(t, "KR p1", idsOf(krP1.Items), []int64{101, 102, 103, 104})
+	if len(b1) != 1 || b1[0] != 0 {
+		t.Fatalf("KR p1 buckets = %v, want [0]", b1)
+	}
+
+	// Page 2 (offset=4, size=4): 1 row from Bucket 0 (105) + 3 rows from Bucket 1 (106, 107, 108) -> Bucket 2 NEVER runs!
+	krP2, b2 := runMovieCountry("KR", 2, 4)
+	assertIDsEqual(t, "KR p2", idsOf(krP2.Items), []int64{105, 106, 107, 108})
+	if len(b2) != 2 || b2[0] != 0 || b2[1] != 1 {
+		t.Fatalf("KR p2 buckets = %v, want [0 1]", b2)
+	}
+
+	// Page 3 (offset=8, size=4): 2 rows from Bucket 2 (109, 110)
+	krP3, b3 := runMovieCountry("KR", 3, 4)
+	assertIDsEqual(t, "KR p3", idsOf(krP3.Items), []int64{109, 110})
+	if len(b3) != 3 || b3[0] != 0 || b3[1] != 1 || b3[2] != 2 {
+		t.Fatalf("KR p3 buckets = %v, want [0 1 2]", b3)
+	}
+
+	// Page 4 (offset=12 >= total=10): ZERO bucket queries run!
+	krP4, b4 := runMovieCountry("KR", 4, 4)
+	if len(krP4.Items) != 0 || len(b4) != 0 {
+		t.Fatalf("KR p4 beyond total = items=%d buckets=%v, want empty & no bucket queries", len(krP4.Items), b4)
+	}
+
+	// 3. FR has 0 fresh, 2 stale (301, 302), 1 missing (303); page 1 size 2 -> Buckets [0, 1], skips Bucket 2!
+	frP1, frB := runMovieCountry("FR", 1, 2)
+	if frP1.Total != 3 {
+		t.Fatalf("FR total = %d, want 3", frP1.Total)
+	}
+	assertIDsEqual(t, "FR p1", idsOf(frP1.Items), []int64{301, 302})
+	if len(frB) != 2 || frB[0] != 0 || frB[1] != 1 {
+		t.Fatalf("FR p1 buckets = %v, want [0 1]", frB)
+	}
+
+	// 4. AR and IR multi-alias matching.
+	arRes, _ := runMovieCountry("AR", 1, 4)
+	assertIDsEqual(t, "AR aliases", idsOf(arRes.Items), []int64{401, 402})
+	irRes, _ := runMovieCountry("IR", 1, 4)
+	assertIDsEqual(t, "IR aliases", idsOf(irRes.Items), []int64{501, 502, 503})
+
+	// 5. TV origin_country matching across KR, FR, AR, IR, US.
+	for code, wantID := range map[string]int64{"KR": 601, "FR": 602, "AR": 603, "IR": 604, "US": 605} {
+		queriedBuckets = nil
+		tq, err := parseDiscoverQuery(url.Values{"type": {"tv"}, "origin_country": {code}, "sort": {"popular"}, "page": {"1"}, "page_size": {"1"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := repo.Discover(ctx, tq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Total != 1 || len(res.Items) != 1 || res.Items[0].TMDBID != wantID {
+			t.Fatalf("TV %s = total=%d items=%#v, want id=%d", code, res.Total, res.Items, wantID)
+		}
+		if len(queriedBuckets) != 1 || queriedBuckets[0] != 0 {
+			t.Fatalf("TV %s should short-circuit on bucket 0, got %v", code, queriedBuckets)
 		}
 	}
 }

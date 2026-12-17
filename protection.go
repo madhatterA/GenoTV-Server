@@ -1,13 +1,25 @@
 package main
 
 import (
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"regexp"
+	"strconv"
 	"sync"
 	"time"
+)
+
+const (
+	// Burst allowances tuned so legitimate Home + Browse + rapid filter-chip
+	// switches (and small multi-device NAT households) never hit false limits
+	// while still bounding abusive floods.
+	requestBurstLimit  = 600
+	requestBurstWindow = 10 * time.Second
+	titleBurstLimit    = 120
+	titleBurstWindow   = time.Minute
 )
 
 type clientEntry struct {
@@ -42,6 +54,23 @@ func clientIP(r *http.Request) string {
 	return host
 }
 func (l *clientLimits) allow(ip string, title bool) bool {
+	ok, _ := l.allowWithRetryAfter(ip, title)
+	return ok
+}
+
+func remainingWindowSeconds(window time.Duration, start, now time.Time) int {
+	rem := window - now.Sub(start)
+	if rem <= 0 {
+		return 1
+	}
+	secs := int(math.Ceil(rem.Seconds()))
+	if secs < 1 {
+		return 1
+	}
+	return secs
+}
+
+func (l *clientLimits) allowWithRetryAfter(ip string, title bool) (bool, int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
@@ -56,32 +85,32 @@ func (l *clientLimits) allow(ip string, title bool) bool {
 	e := l.clients[ip]
 	if e == nil {
 		if len(l.clients) >= 100000 {
-			return false
+			return false, int(requestBurstWindow.Seconds())
 		}
 		e = &clientEntry{requestStart: now, titleStart: now}
 		l.clients[ip] = e
 	}
 	e.seen = now
 	if title {
-		if now.Sub(e.titleStart) >= time.Minute {
+		if now.Sub(e.titleStart) >= titleBurstWindow {
 			e.titleStart = now
 			e.titles = 0
 		}
-		if e.titles >= 60 {
-			return false
+		if e.titles >= titleBurstLimit {
+			return false, remainingWindowSeconds(titleBurstWindow, e.titleStart, now)
 		}
 		e.titles++
-		return true
+		return true, 0
 	}
-	if now.Sub(e.requestStart) >= 10*time.Second {
+	if now.Sub(e.requestStart) >= requestBurstWindow {
 		e.requestStart = now
 		e.requests = 0
 	}
-	if e.requests >= 400 {
-		return false
+	if e.requests >= requestBurstLimit {
+		return false, remainingWindowSeconds(requestBurstWindow, e.requestStart, now)
 	}
 	e.requests++
-	return true
+	return true, 0
 }
 func (l *clientLimits) markLimited(ip string) {
 	l.mu.Lock()
@@ -98,16 +127,23 @@ func (l *clientLimits) limitedCount() int {
 	return count
 }
 func rejectLimit(w http.ResponseWriter) {
+	rejectLimitWithRetryAfter(w, int(requestBurstWindow.Seconds()))
+}
+func rejectLimitWithRetryAfter(w http.ResponseWriter, retryAfterSeconds int) {
+	if retryAfterSeconds < 1 {
+		retryAfterSeconds = 1
+	}
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Retry-After", "10")
+	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds))
 	http.Error(w, "too many requests", http.StatusTooManyRequests)
 }
 func (s *server) limited(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.limits.allow(clientIP(r), false) {
+		ip := clientIP(r)
+		if ok, retryAfter := s.limits.allowWithRetryAfter(ip, false); !ok {
 			s.stats.limited.Add(1)
-			s.limits.markLimited(clientIP(r))
-			rejectLimit(w)
+			s.limits.markLimited(ip)
+			rejectLimitWithRetryAfter(w, retryAfter)
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -120,6 +156,9 @@ var imageProxy = newImageProxy(&url.URL{Scheme: "https", Host: "image.tmdb.org"}
 	Proxy:                 http.ProxyFromEnvironment,
 	DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          128,
+	MaxIdleConnsPerHost:   64,
+	IdleConnTimeout:       60 * time.Second,
 	TLSHandshakeTimeout:   5 * time.Second,
 	ResponseHeaderTimeout: 10 * time.Second,
 })

@@ -147,7 +147,7 @@ func TestTMDBTop250PilotUsesWriterReportsPersistedArtworkAndResumes(t *testing.T
 		t.Fatal(err)
 	}
 	body := func(id int, title string) []byte {
-		return []byte(fmt.Sprintf(`{"id":%d,"title":%q,"original_title":%q,"overview":"overview","vote_average":8.2,"vote_count":33,"popularity":18.1,"genres":[{"id":1,"name":"Drama"}],"external_ids":{"imdb_id":"tt1234567"},"credits":{"cast":[{"id":77,"name":"Cast","profile_path":"/cast.jpg"}],"crew":[]},"keywords":{"keywords":[{"id":2,"name":"test"}]},"images":{"posters":[{"file_path":"/poster.jpg","width":500,"height":750},{"file_path":"/poster2.jpg","width":400,"height":600}],"backdrops":[],"logos":[]},"unknown_payload":"kept-in-durable-json"}`, id, title, title))
+		return []byte(fmt.Sprintf(`{"id":%d,"title":%q,"original_title":%q,"overview":"overview","vote_average":8.2,"vote_count":33,"popularity":18.1,"genres":[{"id":1,"name":"Drama"}],"external_ids":{"imdb_id":"tt1234567"},"credits":{"cast":[{"id":77,"name":"Cast","profile_path":"/cast.jpg"}],"crew":[]},"keywords":{"keywords":[{"id":2,"name":"test"}]},"images":{"posters":[{"file_path":"/poster.jpg","width":500,"height":750},{"file_path":"/poster2.jpg","width":400,"height":600}],"backdrops":[{"file_path":"/backdrop.jpg","width":1280,"height":720}],"logos":[]},"unknown_payload":"kept-in-durable-json"}`, id, title, title))
 	}
 	upstreamCalls := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -169,12 +169,10 @@ func TestTMDBTop250PilotUsesWriterReportsPersistedArtworkAndResumes(t *testing.T
 	if !ok {
 		t.Fatal("test request scope rejected")
 	}
-	posterScope := scope.Endpoint + "|" + scope.Locale + "|" + scope.ScopeKey + "|images.posters"
-	if _, err := pool.Exec(ctx, `INSERT INTO catalog.tmdb_artwork_paths(entity_kind,tmdb_id,role,path,language,source_scope,preferred,observed_at) VALUES('movie',1,'poster','/poster.jpg','',$1,false,now()),('movie',1,'poster','/obsolete.jpg','',$1,false,now())`, posterScope); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO catalog.tmdb_artwork_paths(entity_kind,tmdb_id,role,path,language,source_scope,preferred,observed_at) VALUES('movie',1,'poster','/poster.jpg','','',false,now()),('movie',1,'poster','/obsolete.jpg','','',false,now())`); err != nil {
 		t.Fatal(err)
 	}
-	rootScope := scope.Endpoint + "|" + scope.Locale + "|" + scope.ScopeKey + "|images.posters"
-	if _, err := pool.Exec(ctx, `INSERT INTO catalog.tmdb_artwork_paths(entity_kind,tmdb_id,role,path,language,source_scope,preferred,observed_at) VALUES('movie',2,'poster','/other-title.jpg','',$1,false,now())`, rootScope); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO catalog.tmdb_artwork_paths(entity_kind,tmdb_id,role,path,language,source_scope,preferred,observed_at) VALUES('movie',2,'poster','/other-title.jpg','','',false,now())`); err != nil {
 		t.Fatal(err)
 	}
 	artTx, err := pool.Begin(ctx)
@@ -217,7 +215,7 @@ func TestTMDBTop250PilotUsesWriterReportsPersistedArtworkAndResumes(t *testing.T
 	if string(emptyFields) != "[]" {
 		t.Fatalf("valid nonempty detail reported provider empties: %s", emptyFields)
 	}
-	if added != 2 || removed != 1 || confirmed != 1 || artRows == 0 || len(artBefore) == 0 || len(artAfter) == 0 || cacheReused || attempts != 1 {
+	if added != 1 || removed != 1 || confirmed != 1 || artRows == 0 || len(artBefore) == 0 || len(artAfter) == 0 || cacheReused || attempts != 1 {
 		t.Fatalf("persisted artwork/report mismatch added=%d confirmed=%d artRows=%d before=%s after=%s cache=%v attempts=%d", added, confirmed, artRows, artBefore, artAfter, cacheReused, attempts)
 	}
 	var fields []tmdbTop250Field

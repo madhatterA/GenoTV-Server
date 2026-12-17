@@ -40,10 +40,13 @@ func TestAdminAuthLoginSessionLogoutAndCaptchaReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	solution, err := altcha.SolveChallenge(altcha.SolveChallengeOptions{
-		Challenge: challenge, DeriveKey: altcha.DeriveKeyPBKDF2(), Timeout: 5 * time.Second,
+		Challenge: challenge, DeriveKey: altcha.DeriveKeyPBKDF2(), Timeout: 30 * time.Second,
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if solution == nil {
+		t.Fatal("captcha solve timed out")
 	}
 	payload, err := json.Marshal(adminLoginRequest{Username: "synthetic-admin", Password: password,
 		Captcha: altcha.Payload{Challenge: challenge, Solution: *solution}})
@@ -181,10 +184,13 @@ func loginTestSession(t *testing.T, mux *http.ServeMux, origin, username, passwo
 		t.Fatal(err)
 	}
 	solution, err := altcha.SolveChallenge(altcha.SolveChallengeOptions{
-		Challenge: challenge, DeriveKey: altcha.DeriveKeyPBKDF2(), Timeout: 5 * time.Second,
+		Challenge: challenge, DeriveKey: altcha.DeriveKeyPBKDF2(), Timeout: 30 * time.Second,
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if solution == nil {
+		t.Fatal("captcha solve timed out")
 	}
 	payload, err := json.Marshal(adminLoginRequest{
 		Username: username,

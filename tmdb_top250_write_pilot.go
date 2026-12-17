@@ -525,7 +525,7 @@ func (s *server) writeTMDBTop250Result(ctx context.Context, pool *pgxpool.Pool, 
 func tmdbTop250ArtworkSnapshot(ctx context.Context, tx pgx.Tx, scope tmdbAuthorityScope) ([]map[string]any, error) {
 	prefix := tmdbArtworkSource(scope, "")
 	rootPrefix := scope.Endpoint + "|" + scope.Locale + "|" + scope.ScopeKey + "|"
-	rows, err := tx.Query(ctx, `SELECT jsonb_build_object('kind',entity_kind,'id',tmdb_id,'season',season_number,'episode',episode_number,'role',role,'path',path,'language',language,'scope',source_scope) FROM catalog.tmdb_artwork_paths WHERE source_scope LIKE $1 OR (entity_kind=$2 AND tmdb_id=$3 AND source_scope LIKE $4) ORDER BY entity_kind,tmdb_id,season_number,episode_number,role,language,path`, prefix+"%", scope.EntityKind, scope.TMDBID, rootPrefix+"%")
+	rows, err := tx.Query(ctx, `SELECT jsonb_build_object('kind',entity_kind,'id',tmdb_id,'season',season_number,'episode',episode_number,'role',role,'path',path,'language',language,'scope',source_scope) FROM catalog.tmdb_artwork_paths WHERE source_scope LIKE $1 OR (entity_kind=$2 AND tmdb_id=$3 AND (source_scope = '' OR source_scope LIKE $4)) ORDER BY entity_kind,tmdb_id,season_number,episode_number,role,language,path`, prefix+"%", scope.EntityKind, scope.TMDBID, rootPrefix+"%")
 	if err != nil {
 		return nil, err
 	}

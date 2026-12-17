@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -12,7 +13,7 @@ func TestClientLimitsAndTrustedAddress(t *testing.T) {
 	now := time.Now()
 	l := newClientLimits()
 	l.now = func() time.Time { return now }
-	for i := 0; i < 400; i++ {
+	for i := 0; i < requestBurstLimit; i++ {
 		if !l.allow("a", false) {
 			t.Fatal(i)
 		}
@@ -20,7 +21,7 @@ func TestClientLimitsAndTrustedAddress(t *testing.T) {
 	if l.allow("a", false) || !l.allow("b", false) {
 		t.Fatal("request isolation")
 	}
-	for i := 0; i < 60; i++ {
+	for i := 0; i < titleBurstLimit; i++ {
 		if !l.allow("a", true) {
 			t.Fatal(i)
 		}
@@ -43,6 +44,62 @@ func TestClientLimitsAndTrustedAddress(t *testing.T) {
 		t.Fatal("loopback header ignored")
 	}
 }
+
+func TestHomeBrowseAndFilterChipBurstPermittedAndRateLimitEmitsRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	s := &server{limits: newClientLimits()}
+	s.limits.now = func() time.Time { return now }
+
+	handler := s.limited(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Legitimate Home + Browse + rapid filter-chip burst (e.g. 250 requests)
+	// must all succeed without false 429 or 503 responses.
+	for i := 0; i < 250; i++ {
+		req := httptest.NewRequest("GET", "/api/catalogue/discover/movie?page=1", nil)
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Header.Set("X-Geno-Client-IP", "203.0.113.10")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("burst request %d got status %d, want 200", i, w.Code)
+		}
+	}
+
+	// Exhaust remaining general burst budget.
+	for i := 250; i < requestBurstLimit; i++ {
+		req := httptest.NewRequest("GET", "/api/catalogue/discover/movie?page=1", nil)
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Header.Set("X-Geno-Client-IP", "203.0.113.10")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("budget request %d got status %d, want 200", i, w.Code)
+		}
+	}
+
+	// Advance 4 seconds into the 10-second window; excess request returns 429
+	// (never 503) with an accurate Retry-After of 6 seconds.
+	now = now.Add(4 * time.Second)
+	req := httptest.NewRequest("GET", "/api/catalogue/discover/movie?page=1", nil)
+	req.RemoteAddr = "127.0.0.1:54321"
+	req.Header.Set("X-Geno-Client-IP", "203.0.113.10")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on excess burst, got %d", w.Code)
+	}
+	ra := w.Header().Get("Retry-After")
+	secs, err := strconv.Atoi(ra)
+	if err != nil || secs != 6 {
+		t.Fatalf("expected Retry-After=6, got %q (err=%v)", ra, err)
+	}
+	if w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control=no-store, got %q", w.Header().Get("Cache-Control"))
+	}
+}
+
 func TestImageRejectsInvalidPaths(t *testing.T) {
 	for _, path := range []string{"/t/p/w342/a.jpg?x=1", "/t/p/w342/a.txt", "/t/p/w342/a/b.jpg"} {
 		w := httptest.NewRecorder()

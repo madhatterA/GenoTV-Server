@@ -154,12 +154,100 @@ func TestDiscoverCountryFiltersAreTypedAndBacked(t *testing.T) {
 }
 
 func TestProductionCountryNamesMatchKaggleLabelsExactly(t *testing.T) {
-	if productionCountryLabels["GB"] != "United Kingdom" || productionCountryLabels["US"] != "United States of America" {
-		t.Fatalf("country labels do not match Kaggle/TMDB source labels: %#v", productionCountryLabels)
+	if len(productionCountryAliases) != 36 {
+		t.Fatalf("productionCountryAliases len = %d, want 36", len(productionCountryAliases))
 	}
-	details := productionCountryDetails([]string{"United Kingdom", "United States of America", "USA"})
-	if len(details) != 2 || details[0]["iso_3166_1"] != "GB" || details[1]["iso_3166_1"] != "US" {
-		t.Fatalf("known labels should map and unknown aliases should be skipped: %#v", details)
+	if got, ok := productionCountryCanonicalLabel("GB"); !ok || got != "United Kingdom" {
+		t.Fatalf("GB canonical label = %q (%v), want United Kingdom", got, ok)
+	}
+	if got, ok := productionCountryCanonicalLabel("US"); !ok || got != "United States of America" {
+		t.Fatalf("US canonical label = %q (%v), want United States of America", got, ok)
+	}
+
+	wantRequiredAliases := map[string][]string{
+		"US": {"United States of America", "United States", "USA", "US"},
+		"KR": {"South Korea", "Republic of Korea", "Korea, Republic of", "KR"},
+		"GB": {"United Kingdom", "UK", "GB"},
+		"RU": {"Russia", "Russian Federation", "RU"},
+		"IR": {"Iran", "Iran, Islamic Republic of", "IR"},
+		"TW": {"Taiwan", "Taiwan, Province of China", "TW"},
+		"HK": {"Hong Kong", "Hong Kong SAR China", "HK"},
+		"TR": {"Turkey", "Türkiye", "TR"},
+		"FR": {"France", "FR"},
+		"AR": {"Argentina", "AR"},
+	}
+	for code, want := range wantRequiredAliases {
+		got, ok := productionCountryAliases[code]
+		if !ok {
+			t.Fatalf("missing country code %s", code)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("%s aliases = %#v, want %#v", code, got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s alias[%d] = %q, want %q", code, i, got[i], want[i])
+			}
+		}
+	}
+
+	// Every one of the 36 countries must include its canonical name and ISO-2 code
+	// and round-trip cleanly through translateCatalogueDiscoverQuery + parseDiscoverQuery.
+	for code, aliases := range productionCountryAliases {
+		hasISO := false
+		for _, alias := range aliases {
+			if alias == code {
+				hasISO = true
+			}
+			details := productionCountryDetails([]string{alias})
+			if len(details) != 1 || details[0]["iso_3166_1"] != code || details[0]["name"] != aliases[0] {
+				t.Fatalf("alias %q for %s mapped to %#v, want iso=%s name=%s", alias, code, details, code, aliases[0])
+			}
+		}
+		if !hasISO {
+			t.Fatalf("country %s aliases missing ISO-2 code: %#v", code, aliases)
+		}
+
+		movieQ, err := translateCatalogueDiscoverQuery("movie", url.Values{"with_production_country": {code}})
+		if err != nil || movieQ.Get("production_country") != code || movieQ.Get("include_archive") != "true" {
+			t.Fatalf("movie translate %s = %#v, %v", code, movieQ, err)
+		}
+		parsedMovie, err := parseDiscoverQuery(movieQ)
+		if err != nil || parsedMovie.ProductionCountry != code || len(parsedMovie.ProductionCountryLabels) != len(aliases) {
+			t.Fatalf("movie parse %s = %#v, %v", code, parsedMovie, err)
+		}
+
+		tvQ, err := translateCatalogueDiscoverQuery("tv", url.Values{"with_origin_country": {code}})
+		if err != nil || tvQ.Get("origin_country") != code || tvQ.Get("include_archive") != "true" {
+			t.Fatalf("tv translate %s = %#v, %v", code, tvQ, err)
+		}
+		parsedTV, err := parseDiscoverQuery(tvQ)
+		if err != nil || parsedTV.OriginCountry != code {
+			t.Fatalf("tv parse %s = %#v, %v", code, parsedTV, err)
+		}
+	}
+
+	// Duplicate aliases for the same country deduplicate to canonical code + display name; unknown labels are skipped.
+	details := productionCountryDetails([]string{
+		"United Kingdom", "UK", "United States of America", "USA",
+		"Republic of Korea", "Korea, Republic of", "FR", "Iran, Islamic Republic of",
+		"Türkiye", "Atlantis",
+	})
+	wantDetails := []struct{ code, name string }{
+		{"GB", "United Kingdom"},
+		{"US", "United States of America"},
+		{"KR", "South Korea"},
+		{"FR", "France"},
+		{"IR", "Iran"},
+		{"TR", "Turkey"},
+	}
+	if len(details) != len(wantDetails) {
+		t.Fatalf("details = %#v, want %d entries", details, len(wantDetails))
+	}
+	for i, w := range wantDetails {
+		if details[i]["iso_3166_1"] != w.code || details[i]["name"] != w.name {
+			t.Fatalf("details[%d] = %#v, want iso=%s name=%s", i, details[i], w.code, w.name)
+		}
 	}
 }
 
