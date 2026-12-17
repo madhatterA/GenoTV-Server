@@ -129,7 +129,7 @@ func (h *discoverHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Archive pages can scan the full catalog for an exact total before fetching results.
-		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		result, err = h.archive.Discover(ctx, query)
 		cancel()
 		source = "postgres"
@@ -696,8 +696,9 @@ func (p *postgresDiscoverRepository) Discover(ctx context.Context, query Discove
 		return DiscoverResult{}, err
 	}
 	defer release()
+	hasTitleJoin := query.OriginCountry != "" || query.ProductionCountry != "" || len(query.ProductionCountryLabels) > 0 || query.KeywordName != ""
 	from := "public.media_search_catalog m"
-	if query.OriginCountry != "" || query.ProductionCountry != "" || len(query.ProductionCountryLabels) > 0 || query.KeywordName != "" {
+	if hasTitleJoin {
 		from += " JOIN catalog.titles t ON t.kind=m.media_type AND t.tmdb_id=m.tmdb_id"
 	}
 	var total int64
@@ -720,7 +721,7 @@ func (p *postgresDiscoverRepository) Discover(ctx context.Context, query Discove
 	}
 	const selectCols = `m.media_uid, m.media_type, m.tmdb_id, COALESCE(m.imdb_id,'') AS imdb_id, m.title, COALESCE(m.release_year,0) AS release_year, COALESCE(m.poster_path,'') AS poster_path, COALESCE(m.genres,'{}') AS genres, COALESCE(m.original_language,'') AS original_language, COALESCE(m.imdb_rating,0) AS imdb_rating, COALESCE(m.rt_score,0) AS rt_score, COALESCE(m.meta_score,0) AS meta_score, COALESCE(m.tmdb_rating,0) AS tmdb_rating, COALESCE(m.tmdb_votes,0) AS tmdb_votes, COALESCE(m.tmdb_popularity,0) AS tmdb_popularity, m.tmdb_popularity_observed_at, COALESCE(m.consensus_quality_score,0) AS consensus_quality_score, m.search_rank_score`
 	if query.Sort == "popular" {
-		items, err := p.discoverPopularPage(ctx, selectCols, from, where, args, query.PageSize, offset)
+		items, err := p.discoverPopularPage(ctx, selectCols, from, where, args, query.PageSize, offset, hasTitleJoin && total > 0 && total <= 45000)
 		if err != nil {
 			return DiscoverResult{}, err
 		}
@@ -748,8 +749,18 @@ func (p *postgresDiscoverRepository) discoverPopularPage(
 	selectCols, from, where string,
 	args []any,
 	limit, offset int,
+	preferSelectiveScan bool,
 ) ([]SearchHit, error) {
 	cutoff := p.currentTime().UTC().Add(-discoverPopularityFreshnessWindow)
+	orderDesc := "m.tmdb_popularity DESC, m.media_uid ASC"
+	orderUID := "m.media_uid ASC"
+	if preferSelectiveScan {
+		// Prevent Postgres from choosing a full-table index scan on
+		// idx_msc_discover_popularity* when catalog.titles GIN filters already
+		// narrow the candidate set to <=45K rows.
+		orderDesc = "(m.tmdb_popularity + 0::real) DESC, m.media_uid ASC"
+		orderUID = "(m.media_uid || '') ASC"
+	}
 	type popularBucket struct {
 		index   int
 		cond    string
@@ -760,19 +771,19 @@ func (p *postgresDiscoverRepository) discoverPopularPage(
 		{
 			index:   0,
 			cond:    "m.tmdb_popularity IS NOT NULL AND m.tmdb_popularity_observed_at >= $%d",
-			orderBy: "m.tmdb_popularity DESC, m.media_uid ASC",
+			orderBy: orderDesc,
 			usesCut: true,
 		},
 		{
 			index:   1,
 			cond:    "m.tmdb_popularity IS NOT NULL AND (m.tmdb_popularity > 0::real OR m.tmdb_popularity_observed_at IS NOT NULL) AND (m.tmdb_popularity_observed_at IS NULL OR m.tmdb_popularity_observed_at < $%d)",
-			orderBy: "m.tmdb_popularity DESC, m.media_uid ASC",
+			orderBy: orderDesc,
 			usesCut: true,
 		},
 		{
 			index:   2,
 			cond:    "(m.tmdb_popularity IS NULL OR (m.tmdb_popularity <= 0::real AND m.tmdb_popularity_observed_at IS NULL))",
-			orderBy: "m.media_uid ASC",
+			orderBy: orderUID,
 			usesCut: false,
 		},
 	}
