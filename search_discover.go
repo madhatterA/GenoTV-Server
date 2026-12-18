@@ -540,16 +540,14 @@ func (c *MeiliHTTPClient) Discover(ctx context.Context, query DiscoverQuery) (Di
 const maxDiscoverCountCacheEntries = 2048
 
 type postgresDiscoverRepository struct {
-	pool                 *pgxpool.Pool
-	now                  func() time.Time
-	onPopularBucketQuery func(bucket int)
-	workSem              chan struct{}
-	revMu                sync.Mutex
-	revChecked           bool
-	hasRevTable          bool
-	countMu              sync.Mutex
-	cachedRev            int64
-	countCache           map[string]int64
+	pool        *pgxpool.Pool
+	workSem     chan struct{}
+	revMu       sync.Mutex
+	revChecked  bool
+	hasRevTable bool
+	countMu     sync.Mutex
+	cachedRev   int64
+	countCache  map[string]int64
 }
 
 func newPostgresDiscoverRepository(pool *pgxpool.Pool) *postgresDiscoverRepository {
@@ -562,17 +560,9 @@ func newPostgresDiscoverRepositoryWithConcurrency(pool *pgxpool.Pool, maxConcurr
 	}
 	return &postgresDiscoverRepository{
 		pool:       pool,
-		now:        time.Now,
 		workSem:    make(chan struct{}, maxConcurrent),
 		countCache: make(map[string]int64),
 	}
-}
-
-func (p *postgresDiscoverRepository) currentTime() time.Time {
-	if p.now != nil {
-		return p.now()
-	}
-	return time.Now()
 }
 
 func (p *postgresDiscoverRepository) detectRevisionTable(ctx context.Context) bool {
@@ -684,8 +674,6 @@ func (p *postgresDiscoverRepository) resolveTotal(ctx context.Context, from, whe
 	return total, nil
 }
 
-const discoverPopularityFreshnessWindow = 48 * time.Hour
-
 func (p *postgresDiscoverRepository) Discover(ctx context.Context, query DiscoverQuery) (DiscoverResult, error) {
 	where, args, err := buildDiscoverSQLWhere(query)
 	if err != nil {
@@ -720,18 +708,17 @@ func (p *postgresDiscoverRepository) Discover(ctx context.Context, query Discove
 		return DiscoverResult{Items: []SearchHit{}, Total: total}, nil
 	}
 	const selectCols = `m.media_uid, m.media_type, m.tmdb_id, COALESCE(m.imdb_id,'') AS imdb_id, m.title, COALESCE(m.release_year,0) AS release_year, COALESCE(m.poster_path,'') AS poster_path, COALESCE(m.genres,'{}') AS genres, COALESCE(m.original_language,'') AS original_language, COALESCE(m.imdb_rating,0) AS imdb_rating, COALESCE(m.rt_score,0) AS rt_score, COALESCE(m.meta_score,0) AS meta_score, COALESCE(m.tmdb_rating,0) AS tmdb_rating, COALESCE(m.tmdb_votes,0) AS tmdb_votes, COALESCE(m.tmdb_popularity,0) AS tmdb_popularity, m.tmdb_popularity_observed_at, COALESCE(m.consensus_quality_score,0) AS consensus_quality_score, m.search_rank_score`
-	if query.Sort == "popular" {
-		items, err := p.discoverPopularPage(ctx, selectCols, from, where, args, query.PageSize, offset, hasTitleJoin && total > 0 && total <= 45000)
-		if err != nil {
-			return DiscoverResult{}, err
-		}
-		return DiscoverResult{Items: items, Total: total}, nil
+	orderBy := discoverSQLSort(query.Sort) + ", m.media_uid ASC"
+	if query.Sort == "popular" && hasTitleJoin && total > 0 && total <= 45000 {
+		// Prevent Postgres from choosing a full-table index scan on
+		// idx_msc_discover_browse_popular when catalog.titles GIN filters
+		// already narrow the candidate set to <=45K rows.
+		orderBy = "(m.discover_score + 0::real) DESC, (m.media_uid || '') ASC"
 	}
-	orderBy := discoverSQLSort(query.Sort)
 	pageArgs := append(append([]any(nil), args...), query.PageSize, offset)
 	limitPos, offsetPos := len(args)+1, len(args)+2
 	sql := fmt.Sprintf(`SELECT %s
-		FROM %s WHERE %s ORDER BY %s, m.media_uid ASC LIMIT $%d OFFSET $%d`, selectCols, from, where, orderBy, limitPos, offsetPos)
+		FROM %s WHERE %s ORDER BY %s LIMIT $%d OFFSET $%d`, selectCols, from, where, orderBy, limitPos, offsetPos)
 	rows, err := p.pool.Query(ctx, sql, pageArgs...)
 	if err != nil {
 		return DiscoverResult{}, err
@@ -742,106 +729,6 @@ func (p *postgresDiscoverRepository) Discover(ctx context.Context, query Discove
 		return DiscoverResult{}, err
 	}
 	return DiscoverResult{Items: items, Total: total}, nil
-}
-
-func (p *postgresDiscoverRepository) discoverPopularPage(
-	ctx context.Context,
-	selectCols, from, where string,
-	args []any,
-	limit, offset int,
-	preferSelectiveScan bool,
-) ([]SearchHit, error) {
-	cutoff := p.currentTime().UTC().Add(-discoverPopularityFreshnessWindow)
-	orderDesc := "m.tmdb_popularity DESC, m.media_uid ASC"
-	orderUID := "m.media_uid ASC"
-	if preferSelectiveScan {
-		// Prevent Postgres from choosing a full-table index scan on
-		// idx_msc_discover_popularity* when catalog.titles GIN filters already
-		// narrow the candidate set to <=45K rows.
-		orderDesc = "(m.tmdb_popularity + 0::real) DESC, m.media_uid ASC"
-		orderUID = "(m.media_uid || '') ASC"
-	}
-	type popularBucket struct {
-		index   int
-		cond    string
-		orderBy string
-		usesCut bool
-	}
-	buckets := []popularBucket{
-		{
-			index:   0,
-			cond:    "m.tmdb_popularity IS NOT NULL AND m.tmdb_popularity_observed_at >= $%d",
-			orderBy: orderDesc,
-			usesCut: true,
-		},
-		{
-			index:   1,
-			cond:    "m.tmdb_popularity IS NOT NULL AND (m.tmdb_popularity > 0::real OR m.tmdb_popularity_observed_at IS NOT NULL) AND (m.tmdb_popularity_observed_at IS NULL OR m.tmdb_popularity_observed_at < $%d)",
-			orderBy: orderDesc,
-			usesCut: true,
-		},
-		{
-			index:   2,
-			cond:    "(m.tmdb_popularity IS NULL OR (m.tmdb_popularity <= 0::real AND m.tmdb_popularity_observed_at IS NULL))",
-			orderBy: orderUID,
-			usesCut: false,
-		},
-	}
-
-	items := make([]SearchHit, 0, limit)
-	remaining := limit
-	skip := offset
-	for i, b := range buckets {
-		if remaining <= 0 {
-			break
-		}
-		if p.onPopularBucketQuery != nil {
-			p.onPopularBucketQuery(b.index)
-		}
-		bucketArgs := append([]any(nil), args...)
-		cond := b.cond
-		if b.usesCut {
-			bucketArgs = append(bucketArgs, cutoff)
-			cond = fmt.Sprintf(b.cond, len(bucketArgs))
-		}
-		queryArgs := append(append([]any(nil), bucketArgs...), remaining, skip)
-		limitPos, offsetPos := len(bucketArgs)+1, len(bucketArgs)+2
-		sql := fmt.Sprintf(
-			`SELECT %s FROM %s WHERE %s AND %s ORDER BY %s LIMIT $%d OFFSET $%d`,
-			selectCols, from, where, cond, b.orderBy, limitPos, offsetPos,
-		)
-		rows, err := p.pool.Query(ctx, sql, queryArgs...)
-		if err != nil {
-			return nil, err
-		}
-		batch, err := scanDiscoverHits(rows, remaining)
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, batch...)
-		if len(batch) >= remaining {
-			break
-		}
-		if len(batch) > 0 {
-			remaining -= len(batch)
-			skip = 0
-			continue
-		}
-		if skip > 0 && i < len(buckets)-1 {
-			var bucketCount int64
-			countSQL := fmt.Sprintf(`SELECT count(*) FROM %s WHERE %s AND %s`, from, where, cond)
-			if err := p.pool.QueryRow(ctx, countSQL, bucketArgs...).Scan(&bucketCount); err != nil {
-				return nil, err
-			}
-			if int64(skip) > bucketCount {
-				skip -= int(bucketCount)
-			} else {
-				skip = 0
-			}
-		}
-	}
-	return items, nil
 }
 
 func scanDiscoverHits(rows pgx.Rows, capHint int) ([]SearchHit, error) {
@@ -894,8 +781,35 @@ func (p *postgresDiscoverRepository) LookupDiscoverDates(ctx context.Context, ki
 	return dates, nil
 }
 
+func discoverWantsNonScriptedTV(query DiscoverQuery) bool {
+	if query.Type == "movie" {
+		return false
+	}
+	for _, group := range query.Genres {
+		for _, genre := range group {
+			if genre == "Reality" || genre == "Talk" || genre == "News" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func buildDiscoverSQLWhere(query DiscoverQuery) (string, []any, error) {
-	parts := []string{"TRUE"}
+	parts := []string{
+		"m.is_active",
+		"NOT m.adult",
+		"NOT m.softcore",
+		"NOT m.is_shadow_duplicate",
+	}
+	if query.PersonID == 0 {
+		parts = append(parts, "m.is_released")
+		if discoverWantsNonScriptedTV(query) {
+			parts = append(parts, "m.content_class IN ('feature_film', 'scripted_series', 'miniseries', 'reality_talk_news')")
+		} else {
+			parts = append(parts, "m.content_class IN ('feature_film', 'scripted_series', 'miniseries')")
+		}
+	}
 	args := make([]any, 0, 12)
 	add := func(clause string, value any) {
 		args = append(args, value)
@@ -982,12 +896,12 @@ func buildDiscoverSQLWhere(query DiscoverQuery) (string, []any, error) {
 func discoverSQLSort(sortBy string) string {
 	switch sortBy {
 	case "top_rated":
-		return "NULLIF(GREATEST(m.tmdb_rating, 0::real), 0::real) DESC NULLS LAST, m.tmdb_votes DESC"
+		return "(m.tmdb_votes >= 250) DESC, m.consensus_quality_score DESC NULLS LAST, m.tmdb_votes DESC"
 	case "newest":
 		return "m.release_year DESC NULLS LAST, m.search_rank_score DESC"
 	case "imdb":
 		return "m.imdb_rating DESC NULLS LAST, m.search_rank_score DESC"
 	default:
-		return "CASE WHEN m.tmdb_popularity IS NULL OR (m.tmdb_popularity <= 0::real AND m.tmdb_popularity_observed_at IS NULL) THEN 2 WHEN m.tmdb_popularity_observed_at IS NOT NULL AND m.tmdb_popularity_observed_at >= now() - interval '48 hours' THEN 0 ELSE 1 END ASC, (CASE WHEN m.tmdb_popularity IS NULL OR (m.tmdb_popularity <= 0::real AND m.tmdb_popularity_observed_at IS NULL) THEN NULL ELSE m.tmdb_popularity END) DESC NULLS LAST"
+		return "m.discover_score DESC"
 	}
 }

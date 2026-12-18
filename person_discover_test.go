@@ -18,9 +18,9 @@ func TestDiscoverPersonMembership(t *testing.T) {
 		}
 	}
 	exec(`
- INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,title,tmdb_popularity,genres)
- SELECT 'm'||id,'movie',id,'Movie',CASE WHEN id=4 THEN 999 ELSE 1 END, ARRAY[CASE WHEN id=1 THEN 'Action' ELSE 'Drama' END] FROM generate_series(1,26) id;
- INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,title,tmdb_popularity) VALUES('tv1','tv',1,'Series',500);
+ INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,title,tmdb_popularity,discover_score,status,content_class,genres)
+ SELECT 'm'||id,'movie',id,'Movie',CASE WHEN id=4 THEN 999 ELSE 1 END,CASE WHEN id=4 THEN 20.0 ELSE 1.0 END,'Released','feature_film', ARRAY[CASE WHEN id=1 THEN 'Action' ELSE 'Drama' END] FROM generate_series(1,26) id;
+ INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,title,tmdb_popularity,discover_score,status,content_class) VALUES('tv1','tv',1,'Series',500,15.0,'Ended','scripted_series');
  INSERT INTO catalog.tmdb_authoritative_records(entity_kind,tmdb_id,endpoint,fetched_at,response_sha256,response)
  SELECT media_type,tmdb_id,'detail',now(),repeat('a',64),jsonb_build_object('credits',CASE
  WHEN media_type='tv' THEN '{"cast":[{"id":202}],"crew":[]}'::jsonb

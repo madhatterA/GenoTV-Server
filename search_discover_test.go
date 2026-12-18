@@ -212,6 +212,9 @@ func TestDiscoverSQLUsesBoundValuesAndKeepsAliasAndGrouping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !strings.Contains(where, "m.is_active") || !strings.Contains(where, "m.is_released") || !strings.Contains(where, "NOT m.adult") || !strings.Contains(where, "NOT m.softcore") || !strings.Contains(where, "NOT m.is_shadow_duplicate") || !strings.Contains(where, "m.content_class IN ('feature_film', 'scripted_series', 'miniseries')") {
+		t.Fatalf("missing default safety/classification predicates: %s", where)
+	}
 	if strings.Contains(where, "Comedy") || strings.Contains(where, "Science Fiction") || !strings.Contains(where, "m.genres && $3::text[] AND m.genres && $4::text[]") {
 		t.Fatalf("unsafe or incorrectly grouped where clause: %s", where)
 	}
@@ -222,14 +225,32 @@ func TestDiscoverSQLUsesBoundValuesAndKeepsAliasAndGrouping(t *testing.T) {
 	if !ok || strings.Join(first, ",") != "Science Fiction,Sci-Fi & Fantasy" {
 		t.Fatalf("first genre binding = %#v", args[2])
 	}
-	if got := discoverSQLSort(query.Sort); !strings.Contains(got, "tmdb_popularity") || !strings.Contains(got, "tmdb_popularity_observed_at") || strings.Contains(got, "search_rank_score") || strings.Contains(got, "imdb_votes") {
-		t.Fatalf("popular sort must use dated tmdb_popularity without search_rank_score or votes: %s", got)
+	if got := discoverSQLSort(query.Sort); got != "m.discover_score DESC" {
+		t.Fatalf("popular sort must use discover_score DESC: %s", got)
 	}
-	if got := discoverSQLSort("top_rated"); !strings.Contains(got, "tmdb_rating") || !strings.Contains(got, "tmdb_votes") || strings.Contains(got, "consensus_quality_score") || strings.Contains(got, "search_rank_score") {
-		t.Fatalf("top_rated sort must use tmdb_rating + tmdb_votes without consensus or search_rank_score: %s", got)
+	if got := discoverSQLSort("top_rated"); !strings.Contains(got, "(m.tmdb_votes >= 250) DESC") || !strings.Contains(got, "m.consensus_quality_score DESC NULLS LAST") || !strings.Contains(got, "m.tmdb_votes DESC") {
+		t.Fatalf("top_rated sort must use vote floor + consensus_quality_score: %s", got)
 	}
 	if got := discoverSQLSort("imdb"); !strings.Contains(got, "imdb_rating") {
 		t.Fatalf("imdb sort must stay separate on imdb_rating: %s", got)
+	}
+	for _, tvGenre := range []string{"Reality", "Talk", "News"} {
+		tvQ, err := parseDiscoverQuery(url.Values{"type": {"tv"}, "genres": {tvGenre}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tvWhere, _, err := buildDiscoverSQLWhere(tvQ)
+		if err != nil || !strings.Contains(tvWhere, "reality_talk_news") {
+			t.Fatalf("TV %s should allow reality_talk_news, got %s (%v)", tvGenre, tvWhere, err)
+		}
+	}
+	movieQ, err := parseDiscoverQuery(url.Values{"type": {"movie"}, "genres": {"Action"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	movieWhere, _, err := buildDiscoverSQLWhere(movieQ)
+	if err != nil || strings.Contains(movieWhere, "reality_talk_news") {
+		t.Fatalf("movie browse must not include reality_talk_news, got %s (%v)", movieWhere, err)
 	}
 }
 
@@ -335,59 +356,87 @@ func discoverFixture(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
-func TestDiscoverFrozenTimeDistinctGenreOrderingsAndWinnersOutsideHot(t *testing.T) {
+func TestDiscoverBrowseQualityOrderingsFiltersAndWinnersOutsideHot(t *testing.T) {
 	pool := discoverFixture(t)
 	ctx := context.Background()
 	frozenNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	fresh2h := frozenNow.Add(-2 * time.Hour)
-	freshEdge := frozenNow.Add(-48*time.Hour + time.Minute) // 47h59m ago: inside 48h window
-	staleEdge := frozenNow.Add(-48*time.Hour - time.Minute) // 48h01m ago: stale
 	older10d := frozenNow.Add(-10 * 24 * time.Hour)
 
+	for _, idxName := range []string{
+		"idx_msc_discover_browse_popular",
+		"idx_msc_discover_browse_top_rated",
+	} {
+		var exists bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_indexes
+			WHERE schemaname = 'public' AND tablename = 'media_search_catalog' AND indexname = $1
+		)`, idxName).Scan(&exists); err != nil || !exists {
+			t.Fatalf("expected index %s to exist: exists=%v err=%v", idxName, exists, err)
+		}
+	}
+
 	type seedRow struct {
-		uid, kind string
-		id        int
-		genres    []string
-		pop       *float64
-		obsAt     *time.Time
-		tmdbRate  *float64
-		tmdbVotes int
-		imdbRate  *float64
-		rankScore float64
-		inHot     bool
+		uid, kind    string
+		id           int
+		genres       []string
+		status       string
+		contentClass string
+		isActive     bool
+		adult        bool
+		softcore     bool
+		shadowDup    bool
+		pop          *float64
+		obsAt        *time.Time
+		tmdbRate     *float64
+		tmdbVotes    int
+		imdbRate     *float64
+		cqs          *float64
+		dscore       float64
+		rankScore    float64
+		inHot        bool
 	}
 	f := func(v float64) *float64 { return &v }
 	ts := func(v time.Time) *time.Time { return &v }
 	rows := []seedRow{
-		// Movie genre Action (28): 8 in-genre rows + 1 out-of-genre decoy
-		// 1. Newly hot low-rated title OUTSIDE Hot (winner for popular #1)
-		{uid: "movie_901", kind: "movie", id: 901, genres: []string{"Action"}, pop: f(950), obsAt: ts(fresh2h), tmdbRate: f(4.1), tmdbVotes: 12, imdbRate: f(4.0), rankScore: 5, inHot: false},
-		// 2-3. Equal fresh popularity tie (400) -> movie_100 before movie_200; both inside 48h window
-		{uid: "movie_200", kind: "movie", id: 200, genres: []string{"Action"}, pop: f(400), obsAt: ts(freshEdge), tmdbRate: f(8.8), tmdbVotes: 200, imdbRate: f(7.0), rankScore: 20, inHot: true},
-		{uid: "movie_100", kind: "movie", id: 100, genres: []string{"Action"}, pop: f(400), obsAt: ts(fresh2h), tmdbRate: f(8.8), tmdbVotes: 200, imdbRate: f(7.2), rankScore: 20, inHot: true},
-		// 4. Stale high-popularity decoy (48h01m old, pop=9999) -> behind fresh!
-		{uid: "movie_301", kind: "movie", id: 301, genres: []string{"Action"}, pop: f(9999), obsAt: ts(staleEdge), tmdbRate: f(8.8), tmdbVotes: 500, imdbRate: f(8.1), rankScore: 95, inHot: true},
-		// 5. Older high-rated winner OUTSIDE Hot (tmdb_rating=9.4) -> winner for top_rated #1!
-		{uid: "movie_302", kind: "movie", id: 302, genres: []string{"Action"}, pop: f(10), obsAt: ts(older10d), tmdbRate: f(9.4), tmdbVotes: 800, imdbRate: f(6.5), rankScore: 4, inHot: false},
-		// 6. Undated popularity (obsAt=NULL, pop=500), unrated (tmdb_rating=0), high IMDb (9.9)
-		{uid: "movie_303", kind: "movie", id: 303, genres: []string{"Action"}, pop: f(500), obsAt: nil, tmdbRate: f(0), tmdbVotes: 0, imdbRate: f(9.9), rankScore: 80, inHot: true},
-		// 7. Missing/NULL popularity, rated 7.5
-		{uid: "movie_304", kind: "movie", id: 304, genres: []string{"Action"}, pop: nil, obsAt: nil, tmdbRate: f(7.5), tmdbVotes: 40, imdbRate: f(6.0), rankScore: 15, inHot: false},
-		// 8. Missing/NULL popularity, unrated (tmdb_rating=NULL)
-		{uid: "movie_305", kind: "movie", id: 305, genres: []string{"Action"}, pop: nil, obsAt: nil, tmdbRate: nil, tmdbVotes: 0, imdbRate: f(5.0), rankScore: 10, inHot: false},
-		// 9. Out-of-genre decoy (Comedy only) -> must never appear in Action!
-		{uid: "movie_999", kind: "movie", id: 999, genres: []string{"Comedy"}, pop: f(50000), obsAt: ts(fresh2h), tmdbRate: f(9.9), tmdbVotes: 9999, imdbRate: f(9.9), rankScore: 100, inHot: true},
+		// Movie genre Action (28): 8 eligible feature_film rows ordered by discover_score / consensus_quality_score
+		// 1. Highest discover_score OUTSIDE Hot (winner for popular #1 despite stale obsAt / outside Hot)
+		{uid: "movie_901", kind: "movie", id: 901, genres: []string{"Action"}, status: "Released", contentClass: "feature_film", isActive: true, pop: f(950), obsAt: ts(fresh2h), tmdbRate: f(4.1), tmdbVotes: 300, imdbRate: f(4.0), cqs: f(4.1), dscore: 21.0, rankScore: 5, inHot: false},
+		// 2-3. Equal discover_score tie (19.5) -> movie_100 before movie_200; both eligible
+		{uid: "movie_200", kind: "movie", id: 200, genres: []string{"Action"}, status: "Released", contentClass: "feature_film", isActive: true, pop: f(400), obsAt: ts(fresh2h), tmdbRate: f(8.8), tmdbVotes: 260, imdbRate: f(7.0), cqs: f(8.8), dscore: 19.5, rankScore: 20, inHot: true},
+		{uid: "movie_100", kind: "movie", id: 100, genres: []string{"Action"}, status: "Released", contentClass: "feature_film", isActive: true, pop: f(400), obsAt: ts(fresh2h), tmdbRate: f(8.8), tmdbVotes: 260, imdbRate: f(7.2), cqs: f(8.8), dscore: 19.5, rankScore: 20, inHot: true},
+		// 4. Strong CQS + >=250 votes
+		{uid: "movie_301", kind: "movie", id: 301, genres: []string{"Action"}, status: "Released", contentClass: "feature_film", isActive: true, pop: f(300), obsAt: ts(older10d), tmdbRate: f(8.8), tmdbVotes: 500, imdbRate: f(8.1), cqs: f(8.8), dscore: 18.0, rankScore: 95, inHot: true},
+		// 5. Highest CQS winner OUTSIDE Hot (tmdb_votes=800, cqs=9.4) -> winner for top_rated #1!
+		{uid: "movie_302", kind: "movie", id: 302, genres: []string{"Action"}, status: "Released", contentClass: "feature_film", isActive: true, pop: f(10), obsAt: ts(older10d), tmdbRate: f(9.4), tmdbVotes: 800, imdbRate: f(6.5), cqs: f(9.4), dscore: 14.0, rankScore: 4, inHot: false},
+		// 6. Obscure 10.0-rated item with ONLY 14 votes (< 250) -> MUST lose to >=250-vote rows on top_rated!
+		{uid: "movie_303", kind: "movie", id: 303, genres: []string{"Action"}, status: "Released", contentClass: "feature_film", isActive: true, pop: f(5), obsAt: nil, tmdbRate: f(10.0), tmdbVotes: 14, imdbRate: f(9.9), cqs: f(9.8), dscore: 12.0, rankScore: 80, inHot: true},
+		// 7. 40 votes (< 250), cqs=7.5
+		{uid: "movie_304", kind: "movie", id: 304, genres: []string{"Action"}, status: "Released", contentClass: "feature_film", isActive: true, pop: nil, obsAt: nil, tmdbRate: f(7.5), tmdbVotes: 40, imdbRate: f(6.0), cqs: f(7.5), dscore: 8.0, rankScore: 15, inHot: false},
+		// 8. NULL CQS, 0 votes
+		{uid: "movie_305", kind: "movie", id: 305, genres: []string{"Action"}, status: "Released", contentClass: "feature_film", isActive: true, pop: nil, obsAt: nil, tmdbRate: nil, tmdbVotes: 0, imdbRate: f(5.0), cqs: nil, dscore: 2.0, rankScore: 10, inHot: false},
 
-		// TV genre Drama (18): 8 in-genre rows + 1 out-of-genre decoy
-		{uid: "tv_801", kind: "tv", id: 801, genres: []string{"Drama"}, pop: f(850), obsAt: ts(fresh2h), tmdbRate: f(4.5), tmdbVotes: 15, imdbRate: f(4.2), rankScore: 6, inHot: false},
-		{uid: "tv_250", kind: "tv", id: 250, genres: []string{"Drama"}, pop: f(300), obsAt: ts(freshEdge), tmdbRate: f(8.6), tmdbVotes: 150, imdbRate: f(7.1), rankScore: 22, inHot: true},
-		{uid: "tv_150", kind: "tv", id: 150, genres: []string{"Drama"}, pop: f(300), obsAt: ts(fresh2h), tmdbRate: f(8.6), tmdbVotes: 150, imdbRate: f(7.3), rankScore: 22, inHot: true},
-		{uid: "tv_401", kind: "tv", id: 401, genres: []string{"Drama"}, pop: f(8888), obsAt: ts(staleEdge), tmdbRate: f(8.6), tmdbVotes: 400, imdbRate: f(8.0), rankScore: 92, inHot: true},
-		{uid: "tv_402", kind: "tv", id: 402, genres: []string{"Drama"}, pop: f(12), obsAt: ts(older10d), tmdbRate: f(9.5), tmdbVotes: 700, imdbRate: f(6.4), rankScore: 3, inHot: false},
-		{uid: "tv_403", kind: "tv", id: 403, genres: []string{"Drama"}, pop: f(450), obsAt: nil, tmdbRate: f(0), tmdbVotes: 0, imdbRate: f(9.8), rankScore: 85, inHot: true},
-		{uid: "tv_404", kind: "tv", id: 404, genres: []string{"Drama"}, pop: nil, obsAt: nil, tmdbRate: f(7.2), tmdbVotes: 30, imdbRate: f(6.1), rankScore: 14, inHot: false},
-		{uid: "tv_405", kind: "tv", id: 405, genres: []string{"Drama"}, pop: nil, obsAt: nil, tmdbRate: nil, tmdbVotes: 0, imdbRate: f(5.1), rankScore: 9, inHot: false},
-		{uid: "tv_999", kind: "tv", id: 999, genres: []string{"Comedy"}, pop: f(60000), obsAt: ts(fresh2h), tmdbRate: f(9.9), tmdbVotes: 9999, imdbRate: f(9.9), rankScore: 100, inHot: true},
+		// Explicit exclusion decoys in Action (28) with massive scores that MUST NEVER appear:
+		{uid: "movie_999", kind: "movie", id: 999, genres: []string{"Comedy"}, status: "Released", contentClass: "feature_film", isActive: true, pop: f(50000), obsAt: ts(fresh2h), tmdbRate: f(9.9), tmdbVotes: 9999, imdbRate: f(9.9), cqs: f(9.9), dscore: 999.0, rankScore: 100, inHot: true},
+		{uid: "movie_991", kind: "movie", id: 991, genres: []string{"Action"}, status: "Released", contentClass: "feature_film", isActive: true, adult: true, pop: f(9999), tmdbRate: f(9.9), tmdbVotes: 9999, cqs: f(9.9), dscore: 999.0, rankScore: 100, inHot: false},
+		{uid: "movie_992", kind: "movie", id: 992, genres: []string{"Action"}, status: "Released", contentClass: "feature_film", isActive: true, softcore: true, pop: f(9999), tmdbRate: f(9.9), tmdbVotes: 9999, cqs: f(9.9), dscore: 998.0, rankScore: 100, inHot: false},
+		{uid: "movie_993", kind: "movie", id: 993, genres: []string{"Action"}, status: "Released", contentClass: "feature_film", isActive: true, shadowDup: true, pop: f(9999), tmdbRate: f(9.9), tmdbVotes: 9999, cqs: f(9.9), dscore: 997.0, rankScore: 100, inHot: false},
+		{uid: "movie_994", kind: "movie", id: 994, genres: []string{"Action"}, status: "Released", contentClass: "feature_film", isActive: false, pop: f(9999), tmdbRate: f(9.9), tmdbVotes: 9999, cqs: f(9.9), dscore: 996.0, rankScore: 100, inHot: false},
+		{uid: "movie_995", kind: "movie", id: 995, genres: []string{"Action"}, status: "In Production", contentClass: "feature_film", isActive: true, pop: f(9999), tmdbRate: f(9.9), tmdbVotes: 9999, cqs: f(9.9), dscore: 995.0, rankScore: 100, inHot: false},
+		{uid: "movie_996", kind: "movie", id: 996, genres: []string{"Action"}, status: "Released", contentClass: "short_film", isActive: true, pop: f(9999), tmdbRate: f(9.9), tmdbVotes: 9999, cqs: f(9.9), dscore: 994.0, rankScore: 100, inHot: false},
+
+		// TV genre Drama (18): 8 eligible scripted_series/miniseries rows
+		{uid: "tv_801", kind: "tv", id: 801, genres: []string{"Drama"}, status: "Returning Series", contentClass: "scripted_series", isActive: true, pop: f(850), obsAt: ts(fresh2h), tmdbRate: f(4.5), tmdbVotes: 300, imdbRate: f(4.2), cqs: f(4.5), dscore: 22.0, rankScore: 6, inHot: false},
+		{uid: "tv_250", kind: "tv", id: 250, genres: []string{"Drama"}, status: "Ended", contentClass: "scripted_series", isActive: true, pop: f(300), obsAt: ts(fresh2h), tmdbRate: f(8.6), tmdbVotes: 260, imdbRate: f(7.1), cqs: f(8.6), dscore: 20.5, rankScore: 22, inHot: true},
+		{uid: "tv_150", kind: "tv", id: 150, genres: []string{"Drama"}, status: "Ended", contentClass: "miniseries", isActive: true, pop: f(300), obsAt: ts(fresh2h), tmdbRate: f(8.6), tmdbVotes: 260, imdbRate: f(7.3), cqs: f(8.6), dscore: 20.5, rankScore: 22, inHot: true},
+		{uid: "tv_401", kind: "tv", id: 401, genres: []string{"Drama"}, status: "Ended", contentClass: "scripted_series", isActive: true, pop: f(8888), obsAt: ts(older10d), tmdbRate: f(8.6), tmdbVotes: 400, imdbRate: f(8.0), cqs: f(8.6), dscore: 19.0, rankScore: 92, inHot: true},
+		{uid: "tv_402", kind: "tv", id: 402, genres: []string{"Drama"}, status: "Ended", contentClass: "miniseries", isActive: true, pop: f(12), obsAt: ts(older10d), tmdbRate: f(9.5), tmdbVotes: 700, imdbRate: f(6.4), cqs: f(9.5), dscore: 15.0, rankScore: 3, inHot: false},
+		{uid: "tv_403", kind: "tv", id: 403, genres: []string{"Drama"}, status: "Ended", contentClass: "scripted_series", isActive: true, pop: f(450), obsAt: nil, tmdbRate: f(10.0), tmdbVotes: 12, imdbRate: f(9.8), cqs: f(9.6), dscore: 13.0, rankScore: 85, inHot: true},
+		{uid: "tv_404", kind: "tv", id: 404, genres: []string{"Drama"}, status: "Ended", contentClass: "scripted_series", isActive: true, pop: nil, obsAt: nil, tmdbRate: f(7.2), tmdbVotes: 30, imdbRate: f(6.1), cqs: f(7.2), dscore: 9.0, rankScore: 14, inHot: false},
+		{uid: "tv_405", kind: "tv", id: 405, genres: []string{"Drama"}, status: "Ended", contentClass: "scripted_series", isActive: true, pop: nil, obsAt: nil, tmdbRate: nil, tmdbVotes: 0, imdbRate: f(5.1), cqs: nil, dscore: 1.0, rankScore: 9, inHot: false},
+		// Out-of-genre + non-scripted TV decoys:
+		{uid: "tv_999", kind: "tv", id: 999, genres: []string{"Comedy"}, status: "Returning Series", contentClass: "scripted_series", isActive: true, pop: f(60000), obsAt: ts(fresh2h), tmdbRate: f(9.9), tmdbVotes: 9999, imdbRate: f(9.9), cqs: f(9.9), dscore: 999.0, rankScore: 100, inHot: true},
+		{uid: "tv_990", kind: "tv", id: 990, genres: []string{"Drama", "Reality"}, status: "Returning Series", contentClass: "reality_talk_news", isActive: true, pop: f(9000), obsAt: ts(fresh2h), tmdbRate: f(9.9), tmdbVotes: 9999, cqs: f(9.9), dscore: 500.0, rankScore: 99, inHot: true},
 	}
 
 	for _, r := range rows {
@@ -396,26 +445,22 @@ func TestDiscoverFrozenTimeDistinctGenreOrderingsAndWinnersOutsideHot(t *testing
 			t.Fatal(err)
 		}
 		if _, err := pool.Exec(ctx, `INSERT INTO public.media_search_catalog
-			(media_uid, media_type, tmdb_id, title, genres, tmdb_rating, tmdb_votes, tmdb_popularity, tmdb_popularity_observed_at, imdb_rating, search_rank_score, in_hot_index)
-			VALUES($1,$2,$3,$1,$4,$5,$6,$7,$8,$9,$10,$11)`,
-			r.uid, r.kind, r.id, r.genres, r.tmdbRate, r.tmdbVotes, r.pop, r.obsAt, r.imdbRate, r.rankScore, r.inHot); err != nil {
+			(media_uid, media_type, tmdb_id, title, genres, status, content_class, is_active, adult, softcore, is_shadow_duplicate, tmdb_rating, tmdb_votes, tmdb_popularity, tmdb_popularity_observed_at, imdb_rating, consensus_quality_score, discover_score, search_rank_score, in_hot_index)
+			VALUES($1,$2,$3,$1,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+			r.uid, r.kind, r.id, r.genres, r.status, r.contentClass, r.isActive, r.adult, r.softcore, r.shadowDup, r.tmdbRate, r.tmdbVotes, r.pop, r.obsAt, r.imdbRate, r.cqs, r.dscore, r.rankScore, r.inHot); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	// Verify Meilisearch Hot decoy cannot hijack genre browsing: Hot stub returns 4 decoy hits
-	// matching pageSize=4, so only catalogue-wide routing ensures winners outside Hot win.
 	hotDecoy := &fakeDiscoverMeili{result: DiscoverResult{
 		Items: []SearchHit{{TMDBID: 301}, {TMDBID: 303}, {TMDBID: 200}, {TMDBID: 100}},
 		Total: 4,
 	}}
 	repo := newPostgresDiscoverRepository(pool)
-	repo.now = func() time.Time { return frozenNow }
 	discover := NewDiscoverHandler(hotDecoy, repo)
 	catalogue := NewCatalogueDiscoverHandler(discover)
 
 	fetchCatalogueIDs := func(kind, genreID, sortBy string, page int) []int64 {
-		// Override page_size=4 via /api/discover directly AND check /api/catalogue/discover/{kind} translation
 		q, err := translateCatalogueDiscoverQuery(kind, url.Values{
 			"language":      {"en-US"},
 			"include_adult": {"false"},
@@ -438,7 +483,7 @@ func TestDiscoverFrozenTimeDistinctGenreOrderingsAndWinnersOutsideHot(t *testing
 			t.Fatal(err)
 		}
 		if resp.Source != "postgres" || resp.Tier != "cold" || resp.Total != 8 {
-			t.Fatalf("expected catalogue-wide postgres total=8 for %s %s p%d, got source=%s tier=%s total=%d", kind, sortBy, page, resp.Source, resp.Tier, resp.Total)
+			t.Fatalf("expected catalogue-wide postgres total=8 for %s %s p%d, got source=%s tier=%s total=%d results=%#v", kind, sortBy, page, resp.Source, resp.Tier, resp.Total, resp.Results)
 		}
 		ids := make([]int64, len(resp.Results))
 		for i, item := range resp.Results {
@@ -448,30 +493,39 @@ func TestDiscoverFrozenTimeDistinctGenreOrderingsAndWinnersOutsideHot(t *testing
 	}
 
 	// Movie Action (28):
-	// popular:
-	//   Fresh (<=48h): 901 (950, outside Hot!), 100 (400), 200 (400) [movie_100 < movie_200]
-	//   Stale/undated: 301 (9999, 48h01m), 303 (500, NULL obsAt)
-	//   Missing/NULL:  304, 305 [media_uid ASC]
-	//   Wait: 302 (pop=10, 10d old) is ALSO stale! Order: 301(9999), 303(500), 302(10), then missing 304, 305!
+	// popular: discover_score DESC, media_uid ASC -> 901(21.0, outside Hot!), 100(19.5), 200(19.5), 301(18.0) | 302(14.0), 303(12.0), 304(8.0), 305(2.0)
 	assertIDsEqual(t, "movie popular p1", fetchCatalogueIDs("movie", "28", "popularity.desc", 1), []int64{901, 100, 200, 301})
-	assertIDsEqual(t, "movie popular p2", fetchCatalogueIDs("movie", "28", "popularity.desc", 2), []int64{303, 302, 304, 305})
+	assertIDsEqual(t, "movie popular p2", fetchCatalogueIDs("movie", "28", "popularity.desc", 2), []int64{302, 303, 304, 305})
 
-	// top_rated:
-	//   302 (9.4, outside Hot!), 301 (8.8, 500 votes), 100 (8.8, 200 votes), 200 (8.8, 200 votes),
-	//   304 (7.5), 901 (4.1), unrated 303 (0) & 305 (NULL) [media_uid ASC]
+	// top_rated: (tmdb_votes >= 250) DESC, cqs DESC NULLS LAST, tmdb_votes DESC, media_uid ASC
+	// 302 (9.4, 800v, outside Hot!), 301 (8.8, 500v), 100 (8.8, 260v), 200 (8.8, 260v) | 901 (4.1, 300v), 303 (14v <250!), 304 (40v), 305 (NULL)
 	assertIDsEqual(t, "movie top_rated p1", fetchCatalogueIDs("movie", "28", "vote_average.desc", 1), []int64{302, 301, 100, 200})
-	assertIDsEqual(t, "movie top_rated p2", fetchCatalogueIDs("movie", "28", "vote_average.desc", 2), []int64{304, 901, 303, 305})
+	assertIDsEqual(t, "movie top_rated p2", fetchCatalogueIDs("movie", "28", "vote_average.desc", 2), []int64{901, 303, 304, 305})
 
-	// TV Drama (18):
-	// popular: fresh 801(850, outside Hot!), 150(300), 250(300), stale 401(8888), 403(450), 402(12), missing 404, 405
+	// TV Drama (18) — reality_talk_news row 990 is excluded from Drama browse:
 	assertIDsEqual(t, "tv popular p1", fetchCatalogueIDs("tv", "18", "popularity.desc", 1), []int64{801, 150, 250, 401})
-	assertIDsEqual(t, "tv popular p2", fetchCatalogueIDs("tv", "18", "popularity.desc", 2), []int64{403, 402, 404, 405})
-
-	// top_rated: 402(9.5, outside Hot!), 401(8.6, 400v), 150(8.6, 150v), 250(8.6, 150v), 404(7.2), 801(4.5), unrated 403, 405
+	assertIDsEqual(t, "tv popular p2", fetchCatalogueIDs("tv", "18", "popularity.desc", 2), []int64{402, 403, 404, 405})
 	assertIDsEqual(t, "tv top_rated p1", fetchCatalogueIDs("tv", "18", "vote_average.desc", 1), []int64{402, 401, 150, 250})
-	assertIDsEqual(t, "tv top_rated p2", fetchCatalogueIDs("tv", "18", "vote_average.desc", 2), []int64{404, 801, 403, 405})
+	assertIDsEqual(t, "tv top_rated p2", fetchCatalogueIDs("tv", "18", "vote_average.desc", 2), []int64{801, 403, 404, 405})
 
-	// Verify /api/catalogue/discover/movie & tv HTTP adapter carries sort, winners outside Hot, and vote_average/popularity/vote_count.
+	// Explicit TV Reality (10764) browse DOES return tv_990 (reality_talk_news), while unfiltered TV browse excludes it:
+	realityReq := httptest.NewRequest(http.MethodGet, "/api/catalogue/discover/tv?with_genres=10764&sort_by=popularity.desc", nil)
+	realityReq.SetPathValue("kind", "tv")
+	realityRec := httptest.NewRecorder()
+	catalogue.ServeHTTP(realityRec, realityReq)
+	if realityRec.Code != http.StatusOK || !strings.Contains(realityRec.Body.String(), `"id":990`) {
+		t.Fatalf("expected TV Reality browse to include reality_talk_news tv_990, got code=%d body=%s", realityRec.Code, realityRec.Body.String())
+	}
+
+	unfilteredTVReq := httptest.NewRequest(http.MethodGet, "/api/catalogue/discover/tv?sort_by=popularity.desc", nil)
+	unfilteredTVReq.SetPathValue("kind", "tv")
+	unfilteredTVRec := httptest.NewRecorder()
+	catalogue.ServeHTTP(unfilteredTVRec, unfilteredTVReq)
+	if unfilteredTVRec.Code != http.StatusOK || strings.Contains(unfilteredTVRec.Body.String(), `"id":990`) {
+		t.Fatalf("default unfiltered TV browse must exclude reality_talk_news tv_990, got %s", unfilteredTVRec.Body.String())
+	}
+
+	// Verify /api/catalogue/discover/movie & tv HTTP adapter returns expected #1 outside Hot.
 	for _, tc := range []struct {
 		kind, genre, sortBy string
 		wantFirst           int64
@@ -501,7 +555,7 @@ func TestDiscoverFrozenTimeDistinctGenreOrderingsAndWinnersOutsideHot(t *testing
 		}
 	}
 
-	// Verify explicit IMDb sort remains separate (movie_303 has imdb_rating=9.9 and tmdb_rating=0).
+	// Verify explicit IMDb sort remains separate (movie_303 has imdb_rating=9.9 and tmdb_votes=14).
 	imdbRec := httptest.NewRecorder()
 	discover.ServeHTTP(imdbRec, httptest.NewRequest(http.MethodGet, "/api/discover?type=movie&genres=Action&sort=imdb&page_size=2", nil))
 	var imdbResp discoverResponse
@@ -534,7 +588,7 @@ func TestDiscoverFrozenTimeDistinctGenreOrderingsAndWinnersOutsideHot(t *testing
 		t.Fatalf("meiliDiscoverSort(top_rated) = %#v", s)
 	}
 
-	// Phase 3 Fix 9: verify exact count cache hit across pages & automatic revision bump invalidation.
+	// Verify exact count cache hit across pages & automatic revision bump invalidation.
 	repo.countMu.Lock()
 	cachedCount := len(repo.countCache)
 	repo.countMu.Unlock()
@@ -542,11 +596,10 @@ func TestDiscoverFrozenTimeDistinctGenreOrderingsAndWinnersOutsideHot(t *testing
 		t.Fatalf("expected populated discover countCache after queries")
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO public.media_search_catalog
-		(media_uid, media_type, tmdb_id, title, genres, tmdb_rating, tmdb_votes, tmdb_popularity, tmdb_popularity_observed_at, imdb_rating, search_rank_score, in_hot_index)
-		VALUES('movie_902', 'movie', 902, 'movie_902', ARRAY['Action'], 6.0, 20, 1.0, $1, 6.0, 1.0, false)`, fresh2h); err != nil {
+		(media_uid, media_type, tmdb_id, title, genres, status, content_class, tmdb_rating, tmdb_votes, tmdb_popularity, tmdb_popularity_observed_at, imdb_rating, consensus_quality_score, discover_score, search_rank_score, in_hot_index)
+		VALUES('movie_902', 'movie', 902, 'movie_902', ARRAY['Action'], 'Released', 'feature_film', 6.0, 20, 1.0, $1, 6.0, 6.0, 1.0, 1.0, false)`, fresh2h); err != nil {
 		t.Fatal(err)
 	}
-	// Page 1 of movie Action must now report exact Total=9 (not stale cached 8).
 	afterReq := httptest.NewRequest(http.MethodGet, "/api/discover?type=movie&genres=Action&sort=popular&page=1&page_size=4", nil)
 	afterRec := httptest.NewRecorder()
 	discover.ServeHTTP(afterRec, afterReq)
@@ -558,36 +611,23 @@ func TestDiscoverFrozenTimeDistinctGenreOrderingsAndWinnersOutsideHot(t *testing
 		t.Fatalf("revision-keyed count cache should invalidate on catalog insert: code=%d total=%d want 9", afterRec.Code, afterResp.Total)
 	}
 
-	// Phase 4 Fix 10: verify non-genre sort=popular ALSO routes to archive (not Hot Meili)
-	// and wall-clock 48h expiry updates Discover ordering WITHOUT any title edit.
-	popularReq := httptest.NewRequest(http.MethodGet, "/api/discover?type=movie&sort=popular&page=1&page_size=7", nil)
+	// Verify unfiltered movie popular browse orders by discover_score DESC across released feature films without Hot Meili hijacking.
+	popularReq := httptest.NewRequest(http.MethodGet, "/api/discover?type=movie&sort=popular&page=1&page_size=4", nil)
 	popularRec := httptest.NewRecorder()
 	discover.ServeHTTP(popularRec, popularReq)
 	var popularResp discoverResponse
 	if err := json.Unmarshal(popularRec.Body.Bytes(), &popularResp); err != nil {
 		t.Fatal(err)
 	}
-	if popularRec.Code != http.StatusOK || popularResp.Source != "postgres" || len(popularResp.Results) != 7 {
+	if popularRec.Code != http.StatusOK || popularResp.Source != "postgres" || len(popularResp.Results) != 4 {
 		t.Fatalf("non-genre popular must use postgres archive: code=%d resp=%+v", popularRec.Code, popularResp)
 	}
-	// At frozenNow: fresh [999(50000), 901(950), 100(400), 200(400, 47h59m), 902(1)] ahead of stale [301(9999), 303(500)].
-	if popularResp.Results[3].TMDBID != 200 || popularResp.Results[4].TMDBID != 902 || popularResp.Results[5].TMDBID != 301 || popularResp.Results[6].TMDBID != 303 {
-		t.Fatalf("before 48h wall-clock expiry want [...,200,902,301,303], got %+v", popularResp.Results)
-	}
-	// Advance wall clock by 2 minutes with ZERO DB writes / title edits: movie_200 (48h01m) expires behind movie_902 (fresh), movie_301 (9999), and movie_303 (500).
-	repo.now = func() time.Time { return frozenNow.Add(2 * time.Minute) }
-	expiredRec := httptest.NewRecorder()
-	discover.ServeHTTP(expiredRec, httptest.NewRequest(http.MethodGet, "/api/discover?type=movie&sort=popular&page=1&page_size=7", nil))
-	var expiredResp discoverResponse
-	if err := json.Unmarshal(expiredRec.Body.Bytes(), &expiredResp); err != nil {
-		t.Fatal(err)
-	}
-	if expiredRec.Code != http.StatusOK || expiredResp.Results[3].TMDBID != 902 || expiredResp.Results[4].TMDBID != 301 || expiredResp.Results[5].TMDBID != 303 || expiredResp.Results[6].TMDBID != 200 {
-		t.Fatalf("after 48h wall-clock expiry without title edit want [...,902,301,303,200], got %+v", expiredResp.Results)
-	}
-	if hotDecoy.calls != 0 {
-		t.Fatalf("popular sort must not bypass 48h freshness window via Hot Meili, got %d calls", hotDecoy.calls)
-	}
+	assertIDsEqual(t, "unfiltered movie popular p1", []int64{
+		popularResp.Results[0].TMDBID,
+		popularResp.Results[1].TMDBID,
+		popularResp.Results[2].TMDBID,
+		popularResp.Results[3].TMDBID,
+	}, []int64{999, 901, 100, 200})
 }
 
 func assertIDsEqual(t *testing.T, label string, got, want []int64) {
@@ -644,7 +684,7 @@ func TestDiscoverCountryAliasesSQLAndAll36Codes(t *testing.T) {
 	}
 }
 
-func TestDiscoverCountryMultiAliasMatchingIndexesAndPopularBucketShortCircuit(t *testing.T) {
+func TestDiscoverCountryMultiAliasMatchingIndexesAndBrowseOrder(t *testing.T) {
 	pool := discoverFixture(t)
 	ctx := context.Background()
 
@@ -668,7 +708,7 @@ func TestDiscoverCountryMultiAliasMatchingIndexesAndPopularBucketShortCircuit(t 
 	f := func(v float64) *float64 { return &v }
 	ts := func(v time.Time) *time.Time { return &v }
 
-	insertTitle := func(kind string, id int, prodCountries, origCountries []string, pop *float64, obsAt *time.Time) {
+	insertTitle := func(kind string, id int, prodCountries, origCountries []string, pop *float64, obsAt *time.Time, dscore float64) {
 		t.Helper()
 		if prodCountries == nil {
 			prodCountries = []string{}
@@ -681,60 +721,58 @@ func TestDiscoverCountryMultiAliasMatchingIndexesAndPopularBucketShortCircuit(t 
 			t.Fatal(err)
 		}
 		uid := kind + "_" + strconv.Itoa(id)
+		status := "Released"
+		contentClass := "feature_film"
+		if kind == "tv" {
+			status = "Returning Series"
+			contentClass = "scripted_series"
+		}
 		if _, err := pool.Exec(ctx, `INSERT INTO public.media_search_catalog
-			(media_uid, media_type, tmdb_id, title, genres, tmdb_popularity, tmdb_popularity_observed_at)
-			VALUES($1, $2, $3, $1, ARRAY['Drama'], $4, $5)`,
-			uid, kind, id, pop, obsAt); err != nil {
+			(media_uid, media_type, tmdb_id, title, genres, status, content_class, tmdb_popularity, tmdb_popularity_observed_at, discover_score)
+			VALUES($1, $2, $3, $1, ARRAY['Drama'], $4, $5, $6, $7, $8)`,
+			uid, kind, id, status, contentClass, pop, obsAt, dscore); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	// Seed multi-alias movie entries for KR, US, FR, AR, IR, GB, RU, TW, HK, TR.
-	insertTitle("movie", 101, []string{"South Korea"}, nil, f(500), ts(fresh))
-	insertTitle("movie", 102, []string{"Republic of Korea"}, nil, f(400), ts(fresh))
-	insertTitle("movie", 103, []string{"Korea, Republic of"}, nil, f(300), ts(fresh))
-	insertTitle("movie", 104, []string{"KR"}, nil, f(200), ts(fresh))
-	insertTitle("movie", 105, []string{"Republic of Korea"}, nil, f(100), ts(fresh))
-	insertTitle("movie", 106, []string{"South Korea"}, nil, f(900), ts(stale))
-	insertTitle("movie", 107, []string{"KR"}, nil, f(800), ts(stale))
-	insertTitle("movie", 108, []string{"South Korea"}, nil, f(700), ts(stale))
-	insertTitle("movie", 109, []string{"South Korea"}, nil, nil, nil)
-	insertTitle("movie", 110, []string{"KR"}, nil, nil, nil)
+	// Seed multi-alias movie entries for KR, US, FR, AR, IR, and TV entries for KR, FR, AR, IR, US.
+	insertTitle("movie", 101, []string{"South Korea"}, nil, f(500), ts(fresh), 20.0)
+	insertTitle("movie", 102, []string{"Republic of Korea"}, nil, f(400), ts(fresh), 19.0)
+	insertTitle("movie", 103, []string{"Korea, Republic of"}, nil, f(300), ts(fresh), 18.0)
+	insertTitle("movie", 104, []string{"KR"}, nil, f(200), ts(fresh), 17.0)
+	insertTitle("movie", 105, []string{"Republic of Korea"}, nil, f(100), ts(fresh), 16.0)
+	insertTitle("movie", 106, []string{"South Korea"}, nil, f(900), ts(stale), 15.0)
+	insertTitle("movie", 107, []string{"KR"}, nil, f(800), ts(stale), 14.0)
+	insertTitle("movie", 108, []string{"South Korea"}, nil, f(700), ts(stale), 13.0)
+	insertTitle("movie", 109, []string{"South Korea"}, nil, nil, nil, 2.0)
+	insertTitle("movie", 110, []string{"KR"}, nil, nil, nil, 1.0)
 
-	insertTitle("movie", 201, []string{"United States of America"}, nil, f(600), ts(fresh))
-	insertTitle("movie", 202, []string{"United States"}, nil, f(500), ts(fresh))
-	insertTitle("movie", 203, []string{"USA"}, nil, f(400), ts(fresh))
-	insertTitle("movie", 204, []string{"US"}, nil, f(300), ts(fresh))
+	insertTitle("movie", 201, []string{"United States of America"}, nil, f(600), ts(fresh), 20.0)
+	insertTitle("movie", 202, []string{"United States"}, nil, f(500), ts(fresh), 19.0)
+	insertTitle("movie", 203, []string{"USA"}, nil, f(400), ts(fresh), 18.0)
+	insertTitle("movie", 204, []string{"US"}, nil, f(300), ts(fresh), 17.0)
 
-	insertTitle("movie", 301, []string{"France"}, nil, f(350), ts(stale))
-	insertTitle("movie", 302, []string{"FR"}, nil, f(250), ts(stale))
-	insertTitle("movie", 303, []string{"FR"}, nil, nil, nil)
+	insertTitle("movie", 301, []string{"France"}, nil, f(350), ts(stale), 15.0)
+	insertTitle("movie", 302, []string{"FR"}, nil, f(250), ts(stale), 14.0)
+	insertTitle("movie", 303, []string{"FR"}, nil, nil, nil, 1.0)
 
-	insertTitle("movie", 401, []string{"Argentina"}, nil, f(200), ts(fresh))
-	insertTitle("movie", 402, []string{"AR"}, nil, f(150), ts(fresh))
+	insertTitle("movie", 401, []string{"Argentina"}, nil, f(200), ts(fresh), 15.0)
+	insertTitle("movie", 402, []string{"AR"}, nil, f(150), ts(fresh), 14.0)
 
-	insertTitle("movie", 501, []string{"Iran"}, nil, f(300), ts(fresh))
-	insertTitle("movie", 502, []string{"Iran, Islamic Republic of"}, nil, f(250), ts(fresh))
-	insertTitle("movie", 503, []string{"IR"}, nil, f(200), ts(fresh))
+	insertTitle("movie", 501, []string{"Iran"}, nil, f(300), ts(fresh), 16.0)
+	insertTitle("movie", 502, []string{"Iran, Islamic Republic of"}, nil, f(250), ts(fresh), 15.0)
+	insertTitle("movie", 503, []string{"IR"}, nil, f(200), ts(fresh), 14.0)
 
-	// Seed TV entries with origin_countries.
-	insertTitle("tv", 601, nil, []string{"KR"}, f(900), ts(fresh))
-	insertTitle("tv", 602, nil, []string{"FR"}, f(800), ts(fresh))
-	insertTitle("tv", 603, nil, []string{"AR"}, f(700), ts(fresh))
-	insertTitle("tv", 604, nil, []string{"IR"}, f(600), ts(fresh))
-	insertTitle("tv", 605, nil, []string{"US"}, f(500), ts(fresh))
+	insertTitle("tv", 601, nil, []string{"KR"}, f(900), ts(fresh), 20.0)
+	insertTitle("tv", 602, nil, []string{"FR"}, f(800), ts(fresh), 20.0)
+	insertTitle("tv", 603, nil, []string{"AR"}, f(700), ts(fresh), 20.0)
+	insertTitle("tv", 604, nil, []string{"IR"}, f(600), ts(fresh), 20.0)
+	insertTitle("tv", 605, nil, []string{"US"}, f(500), ts(fresh), 20.0)
 
 	repo := newPostgresDiscoverRepository(pool)
-	repo.now = func() time.Time { return frozenNow }
 
-	var queriedBuckets []int
-	repo.onPopularBucketQuery = func(bucket int) {
-		queriedBuckets = append(queriedBuckets, bucket)
-	}
-
-	runMovieCountry := func(code string, page, pageSize int) (DiscoverResult, []int) {
+	runMovieCountry := func(code string, page, pageSize int) DiscoverResult {
 		t.Helper()
-		queriedBuckets = nil
 		q, err := parseDiscoverQuery(url.Values{
 			"type":               {"movie"},
 			"production_country": {code},
@@ -749,7 +787,7 @@ func TestDiscoverCountryMultiAliasMatchingIndexesAndPopularBucketShortCircuit(t 
 		if err != nil {
 			t.Fatal(err)
 		}
-		return res, append([]int(nil), queriedBuckets...)
+		return res
 	}
 
 	idsOf := func(items []SearchHit) []int64 {
@@ -760,68 +798,41 @@ func TestDiscoverCountryMultiAliasMatchingIndexesAndPopularBucketShortCircuit(t 
 		return out
 	}
 
-	// 1. US matches all 4 alias forms; page 1 (size 4) fills from Bucket 0 alone -> Buckets 1 & 2 NEVER run!
-	usRes, usBuckets := runMovieCountry("US", 1, 4)
+	usRes := runMovieCountry("US", 1, 4)
 	if usRes.Total != 4 {
 		t.Fatalf("US total = %d, want 4", usRes.Total)
 	}
 	assertIDsEqual(t, "US aliases", idsOf(usRes.Items), []int64{201, 202, 203, 204})
-	if len(usBuckets) != 1 || usBuckets[0] != 0 {
-		t.Fatalf("US page 1 should short-circuit after bucket 0, got buckets %v", usBuckets)
-	}
 
-	// 2. KR matches all 10 titles across all 4 aliases and short-circuits buckets accurately across pages:
-	// Bucket 0 (fresh): 101, 102, 103, 104, 105
-	// Bucket 1 (stale): 106, 107, 108
-	// Bucket 2 (missing): 109, 110
-	krP1, b1 := runMovieCountry("KR", 1, 4)
+	krP1 := runMovieCountry("KR", 1, 4)
 	if krP1.Total != 10 {
 		t.Fatalf("KR total = %d, want 10", krP1.Total)
 	}
 	assertIDsEqual(t, "KR p1", idsOf(krP1.Items), []int64{101, 102, 103, 104})
-	if len(b1) != 1 || b1[0] != 0 {
-		t.Fatalf("KR p1 buckets = %v, want [0]", b1)
-	}
 
-	// Page 2 (offset=4, size=4): 1 row from Bucket 0 (105) + 3 rows from Bucket 1 (106, 107, 108) -> Bucket 2 NEVER runs!
-	krP2, b2 := runMovieCountry("KR", 2, 4)
+	krP2 := runMovieCountry("KR", 2, 4)
 	assertIDsEqual(t, "KR p2", idsOf(krP2.Items), []int64{105, 106, 107, 108})
-	if len(b2) != 2 || b2[0] != 0 || b2[1] != 1 {
-		t.Fatalf("KR p2 buckets = %v, want [0 1]", b2)
-	}
 
-	// Page 3 (offset=8, size=4): 2 rows from Bucket 2 (109, 110)
-	krP3, b3 := runMovieCountry("KR", 3, 4)
+	krP3 := runMovieCountry("KR", 3, 4)
 	assertIDsEqual(t, "KR p3", idsOf(krP3.Items), []int64{109, 110})
-	if len(b3) != 3 || b3[0] != 0 || b3[1] != 1 || b3[2] != 2 {
-		t.Fatalf("KR p3 buckets = %v, want [0 1 2]", b3)
+
+	krP4 := runMovieCountry("KR", 4, 4)
+	if len(krP4.Items) != 0 {
+		t.Fatalf("KR p4 beyond total = items=%d, want empty", len(krP4.Items))
 	}
 
-	// Page 4 (offset=12 >= total=10): ZERO bucket queries run!
-	krP4, b4 := runMovieCountry("KR", 4, 4)
-	if len(krP4.Items) != 0 || len(b4) != 0 {
-		t.Fatalf("KR p4 beyond total = items=%d buckets=%v, want empty & no bucket queries", len(krP4.Items), b4)
-	}
-
-	// 3. FR has 0 fresh, 2 stale (301, 302), 1 missing (303); page 1 size 2 -> Buckets [0, 1], skips Bucket 2!
-	frP1, frB := runMovieCountry("FR", 1, 2)
+	frP1 := runMovieCountry("FR", 1, 2)
 	if frP1.Total != 3 {
 		t.Fatalf("FR total = %d, want 3", frP1.Total)
 	}
 	assertIDsEqual(t, "FR p1", idsOf(frP1.Items), []int64{301, 302})
-	if len(frB) != 2 || frB[0] != 0 || frB[1] != 1 {
-		t.Fatalf("FR p1 buckets = %v, want [0 1]", frB)
-	}
 
-	// 4. AR and IR multi-alias matching.
-	arRes, _ := runMovieCountry("AR", 1, 4)
+	arRes := runMovieCountry("AR", 1, 4)
 	assertIDsEqual(t, "AR aliases", idsOf(arRes.Items), []int64{401, 402})
-	irRes, _ := runMovieCountry("IR", 1, 4)
+	irRes := runMovieCountry("IR", 1, 4)
 	assertIDsEqual(t, "IR aliases", idsOf(irRes.Items), []int64{501, 502, 503})
 
-	// 5. TV origin_country matching across KR, FR, AR, IR, US.
 	for code, wantID := range map[string]int64{"KR": 601, "FR": 602, "AR": 603, "IR": 604, "US": 605} {
-		queriedBuckets = nil
 		tq, err := parseDiscoverQuery(url.Values{"type": {"tv"}, "origin_country": {code}, "sort": {"popular"}, "page": {"1"}, "page_size": {"1"}})
 		if err != nil {
 			t.Fatal(err)
@@ -832,9 +843,6 @@ func TestDiscoverCountryMultiAliasMatchingIndexesAndPopularBucketShortCircuit(t 
 		}
 		if res.Total != 1 || len(res.Items) != 1 || res.Items[0].TMDBID != wantID {
 			t.Fatalf("TV %s = total=%d items=%#v, want id=%d", code, res.Total, res.Items, wantID)
-		}
-		if len(queriedBuckets) != 1 || queriedBuckets[0] != 0 {
-			t.Fatalf("TV %s should short-circuit on bucket 0, got %v", code, queriedBuckets)
 		}
 	}
 }
