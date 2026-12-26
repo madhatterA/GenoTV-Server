@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"sync"
 
@@ -13,12 +12,15 @@ const defaultColdDBConcurrency = 6
 
 // postgresSearchRepository serves the Phase 1 cold catalog.
 type postgresSearchRepository struct {
-	pool         *pgxpool.Pool
-	aliasMu      sync.Mutex
-	aliasChecked bool
-	hasAliasCols bool
-	hasFormerCol bool
-	coldSem      chan struct{}
+	pool             *pgxpool.Pool
+	aliasMu          sync.Mutex
+	aliasChecked     bool
+	hasAliasCols     bool
+	hasFormerCol     bool
+	hasBackdropCol   bool
+	hasExtendedCols  bool
+	hasPeopleProfile bool
+	coldSem          chan struct{}
 }
 
 func newPostgresSearchRepository(pool *pgxpool.Pool) *postgresSearchRepository {
@@ -50,40 +52,60 @@ func acquireDBSlot(ctx context.Context, sem chan struct{}) (func(), error) {
 	}
 }
 
-func (p *postgresSearchRepository) detectAliasColumns(ctx context.Context) (bool, bool) {
+func (p *postgresSearchRepository) detectSchemaCols(ctx context.Context) (hasOrigAlt, hasFormer, hasBackdrop, hasExtended, hasPeopleProfile bool) {
 	p.aliasMu.Lock()
 	if p.aliasChecked {
-		hasOrigAlt, hasFormer := p.hasAliasCols, p.hasFormerCol
+		hasOrigAlt, hasFormer, hasBackdrop, hasExtended, hasPeopleProfile = p.hasAliasCols, p.hasFormerCol, p.hasBackdropCol, p.hasExtendedCols, p.hasPeopleProfile
 		p.aliasMu.Unlock()
-		return hasOrigAlt, hasFormer
+		return
 	}
 	p.aliasMu.Unlock()
 
 	if p.pool == nil || ctx.Err() != nil {
-		return false, false
+		return false, false, false, false, false
 	}
-	var hasOrig, hasAlt, hasFormer bool
+	var hasOrig, hasAlt, hasFormerCol, hasBackdropCol, hasTags, hasContentClass, hasCollID, hasCollName, hasAdult, hasSoftcore, hasProfile bool
 	err := p.pool.QueryRow(ctx, `SELECT
 		EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='media_search_catalog' AND column_name='original_title'),
 		EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='media_search_catalog' AND column_name='alt_titles'),
-		EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='media_search_catalog' AND column_name='former_titles')`).Scan(&hasOrig, &hasAlt, &hasFormer)
+		EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='media_search_catalog' AND column_name='former_titles'),
+		EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='media_search_catalog' AND column_name='backdrop_path'),
+		EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='media_search_catalog' AND column_name='tags'),
+		EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='media_search_catalog' AND column_name='content_class'),
+		EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='media_search_catalog' AND column_name='collection_id'),
+		EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='media_search_catalog' AND column_name='collection_name'),
+		EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='media_search_catalog' AND column_name='adult'),
+		EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='media_search_catalog' AND column_name='softcore'),
+		EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='people_search_catalog' AND column_name='profile_path')`).Scan(
+		&hasOrig, &hasAlt, &hasFormerCol, &hasBackdropCol, &hasTags, &hasContentClass, &hasCollID, &hasCollName, &hasAdult, &hasSoftcore, &hasProfile)
 	if err != nil {
-		return false, false
+		return false, false, false, false, false
 	}
+	hasOrigAlt = hasOrig && hasAlt
+	hasExtended = hasBackdropCol && hasTags && hasContentClass && hasCollID && hasCollName && hasAdult && hasSoftcore
 	p.aliasMu.Lock()
-	p.hasAliasCols = hasOrig && hasAlt
-	p.hasFormerCol = hasFormer
+	p.hasAliasCols = hasOrigAlt
+	p.hasFormerCol = hasFormerCol
+	p.hasBackdropCol = hasBackdropCol
+	p.hasExtendedCols = hasExtended
+	p.hasPeopleProfile = hasProfile
 	p.aliasChecked = true
 	p.aliasMu.Unlock()
-	return hasOrig && hasAlt, hasFormer
+	return hasOrigAlt, hasFormerCol, hasBackdropCol, hasExtended, hasProfile
 }
 
 func (p *postgresSearchRepository) LookupID(ctx context.Context, id SearchID) ([]SearchHit, error) {
-	hasAliases, hasFormer := p.detectAliasColumns(ctx)
+	hasAliases, hasFormer, hasBackdrop, hasExtended, _ := p.detectSchemaCols(ctx)
+	extraSelect := ``
+	if hasExtended {
+		extraSelect = `, COALESCE(backdrop_path, ''), COALESCE(content_class, ''), COALESCE(tags, '{}'), COALESCE(collection_id, 0), COALESCE(collection_name, ''), COALESCE(adult, false), COALESCE(softcore, false)`
+	} else if hasBackdrop {
+		extraSelect = `, COALESCE(backdrop_path, '')`
+	}
 	if !hasAliases {
 		rows, err := p.pool.Query(ctx, `SELECT media_uid, media_type, tmdb_id, imdb_id, title, release_year, poster_path, search_rank_score,
 			round(imdb_rating::numeric,1)::double precision, COALESCE(genres, '{}'), COALESCE(original_language, ''),
-			rt_score, meta_score, round(tmdb_rating::numeric,3)::double precision, round(consensus_quality_score::numeric,3)::double precision
+			rt_score, meta_score, round(tmdb_rating::numeric,3)::double precision, round(consensus_quality_score::numeric,3)::double precision`+extraSelect+`
 			FROM public.media_search_catalog
 			WHERE ($1 = 'imdb' AND imdb_id = $2) OR ($1 = 'tmdb' AND tmdb_id = $3 AND ($4 = '' OR media_type = $4))
 			ORDER BY media_type, media_uid LIMIT 2`, string(id.Kind), id.IMDb, id.TMDB, id.MediaType)
@@ -91,7 +113,7 @@ func (p *postgresSearchRepository) LookupID(ctx context.Context, id SearchID) ([
 			return nil, err
 		}
 		defer rows.Close()
-		return scanMediaHits(rows)
+		return scanMediaHitsInternal(rows, false, hasBackdrop, hasExtended)
 	}
 	aliasExpr := `COALESCE(alt_titles, '{}')`
 	if hasFormer {
@@ -100,7 +122,7 @@ func (p *postgresSearchRepository) LookupID(ctx context.Context, id SearchID) ([
 	rows, err := p.pool.Query(ctx, `SELECT media_uid, media_type, tmdb_id, imdb_id, title, release_year, poster_path, search_rank_score,
 		round(imdb_rating::numeric,1)::double precision, COALESCE(genres, '{}'), COALESCE(original_language, ''),
 		rt_score, meta_score, round(tmdb_rating::numeric,3)::double precision, round(consensus_quality_score::numeric,3)::double precision,
-		COALESCE(original_title, ''), `+aliasExpr+`
+		COALESCE(original_title, ''), `+aliasExpr+extraSelect+`
 		FROM public.media_search_catalog
 		WHERE ($1 = 'imdb' AND imdb_id = $2) OR ($1 = 'tmdb' AND tmdb_id = $3 AND ($4 = '' OR media_type = $4))
 		ORDER BY media_type, media_uid LIMIT 2`, string(id.Kind), id.IMDb, id.TMDB, id.MediaType)
@@ -108,16 +130,13 @@ func (p *postgresSearchRepository) LookupID(ctx context.Context, id SearchID) ([
 		return nil, err
 	}
 	defer rows.Close()
-	return scanMediaHitsWithAliases(rows)
+	return scanMediaHitsInternal(rows, true, hasBackdrop, hasExtended)
 }
 
 func (p *postgresSearchRepository) SearchMedia(ctx context.Context, spec SearchSpec) ([]SearchHit, error) {
-	query := strings.TrimSpace(spec.Query)
+	query := clampUTF8Runes(strings.TrimSpace(spec.Query), maxSearchQueryRunes)
 	if query == "" {
 		return []SearchHit{}, nil
-	}
-	if len([]rune(query)) > maxSearchQueryRunes {
-		return nil, fmt.Errorf("search query exceeds %d characters", maxSearchQueryRunes)
 	}
 	release, err := acquireDBSlot(ctx, p.coldSem)
 	if err != nil {
@@ -132,18 +151,24 @@ func (p *postgresSearchRepository) SearchMedia(ctx context.Context, spec SearchS
 	if spec.Year > 0 {
 		year = spec.Year
 	}
-	hasAliases, hasFormer := p.detectAliasColumns(ctx)
+	hasAliases, hasFormer, hasBackdrop, hasExtended, _ := p.detectSchemaCols(ctx)
+	extraSelect := ``
+	if hasExtended {
+		extraSelect = `, COALESCE(m.backdrop_path, ''), COALESCE(m.content_class, ''), COALESCE(m.tags, '{}'), COALESCE(m.collection_id, 0), COALESCE(m.collection_name, ''), COALESCE(m.adult, false), COALESCE(m.softcore, false)`
+	} else if hasBackdrop {
+		extraSelect = `, COALESCE(m.backdrop_path, '')`
+	}
 	if !hasAliases {
 		rows, err := p.pool.Query(ctx, `SELECT c.media_uid, c.media_type, c.tmdb_id, c.imdb_id, c.title, c.release_year, c.poster_path, c.search_rank_score,
 			round(m.imdb_rating::numeric,1)::double precision, COALESCE(m.genres, '{}'), COALESCE(m.original_language, ''),
-			m.rt_score, m.meta_score, round(m.tmdb_rating::numeric,3)::double precision, round(m.consensus_quality_score::numeric,3)::double precision
+			m.rt_score, m.meta_score, round(m.tmdb_rating::numeric,3)::double precision, round(m.consensus_quality_score::numeric,3)::double precision`+extraSelect+`
 			FROM public.search_media_catalog_typed($1, $2, $3, $4) c
 			JOIN public.media_search_catalog m USING (media_uid)`, query, year, nullableSearchType(typ), boundedSearchLimit(spec.Limit, searchDefaultLimit))
 		if err != nil {
 			return nil, err
 		}
 		defer rows.Close()
-		return scanMediaHits(rows)
+		return scanMediaHitsInternal(rows, false, hasBackdrop, hasExtended)
 	}
 	aliasExpr := `COALESCE(m.alt_titles, '{}')`
 	if hasFormer {
@@ -152,41 +177,45 @@ func (p *postgresSearchRepository) SearchMedia(ctx context.Context, spec SearchS
 	rows, err := p.pool.Query(ctx, `SELECT c.media_uid, c.media_type, c.tmdb_id, c.imdb_id, c.title, c.release_year, c.poster_path, c.search_rank_score,
 		round(m.imdb_rating::numeric,1)::double precision, COALESCE(m.genres, '{}'), COALESCE(m.original_language, ''),
 		m.rt_score, m.meta_score, round(m.tmdb_rating::numeric,3)::double precision, round(m.consensus_quality_score::numeric,3)::double precision,
-		COALESCE(m.original_title, ''), `+aliasExpr+`
+		COALESCE(m.original_title, ''), `+aliasExpr+extraSelect+`
 		FROM public.search_media_catalog_typed($1, $2, $3, $4) c
 		JOIN public.media_search_catalog m USING (media_uid)`, query, year, nullableSearchType(typ), boundedSearchLimit(spec.Limit, searchDefaultLimit))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanMediaHitsWithAliases(rows)
+	return scanMediaHitsInternal(rows, true, hasBackdrop, hasExtended)
 }
 
 func (p *postgresSearchRepository) SearchPeople(ctx context.Context, spec SearchSpec) ([]SearchHit, error) {
-	query := strings.TrimSpace(spec.Query)
+	query := clampUTF8Runes(strings.TrimSpace(spec.Query), maxSearchQueryRunes)
 	if query == "" {
 		return []SearchHit{}, nil
-	}
-	if len([]rune(query)) > maxSearchQueryRunes {
-		return nil, fmt.Errorf("search query exceeds %d characters", maxSearchQueryRunes)
 	}
 	release, err := acquireDBSlot(ctx, p.coldSem)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	rows, err := p.pool.Query(ctx, `SELECT person_id, name FROM public.search_people_catalog($1, $2)`, query, boundedSearchLimit(spec.Limit, 5))
+	_, _, _, _, hasPeopleProfile := p.detectSchemaCols(ctx)
+	sqlQuery := `SELECT person_id, name, ''::text FROM public.search_people_catalog($1, $2)`
+	if hasPeopleProfile {
+		sqlQuery = `SELECT p.person_id, p.name, COALESCE(psc.profile_path, '')
+			FROM public.search_people_catalog($1, $2) p
+			LEFT JOIN public.people_search_catalog psc ON psc.id = p.person_id`
+	}
+	rows, err := p.pool.Query(ctx, sqlQuery, query, boundedSearchLimit(spec.Limit, 5))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	hits := make([]SearchHit, 0, boundedSearchLimit(spec.Limit, 5))
 	for rows.Next() {
-		var id, name string
-		if err := rows.Scan(&id, &name); err != nil {
+		var id, name, profilePath string
+		if err := rows.Scan(&id, &name, &profilePath); err != nil {
 			return nil, err
 		}
-		hits = append(hits, SearchHit{ID: id, Kind: "person", IMDbID: id, Title: name, Score: 0.7, Tier: "cold"})
+		hits = append(hits, SearchHit{ID: id, Kind: "person", IMDbID: id, Title: name, ProfilePath: profilePath, Score: 0.7, Tier: "cold"})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -218,14 +247,14 @@ type mediaSearchRows interface {
 }
 
 func scanMediaHits(rows mediaSearchRows) ([]SearchHit, error) {
-	return scanMediaHitsInternal(rows, false)
+	return scanMediaHitsInternal(rows, false, false, false)
 }
 
 func scanMediaHitsWithAliases(rows mediaSearchRows) ([]SearchHit, error) {
-	return scanMediaHitsInternal(rows, true)
+	return scanMediaHitsInternal(rows, true, false, false)
 }
 
-func scanMediaHitsInternal(rows mediaSearchRows, withAliases bool) ([]SearchHit, error) {
+func scanMediaHitsInternal(rows mediaSearchRows, withAliases, withBackdrop, withExtended bool) ([]SearchHit, error) {
 	hits := make([]SearchHit, 0)
 	for rows.Next() {
 		var hit SearchHit
@@ -238,6 +267,11 @@ func scanMediaHitsInternal(rows mediaSearchRows, withAliases bool) ([]SearchHit,
 		}
 		if withAliases {
 			dest = append(dest, &hit.OriginalTitle, &hit.AltTitles)
+		}
+		if withExtended {
+			dest = append(dest, &hit.BackdropPath, &hit.ContentClass, &hit.Tags, &hit.CollectionID, &hit.CollectionName, &hit.Adult, &hit.Softcore)
+		} else if withBackdrop {
+			dest = append(dest, &hit.BackdropPath)
 		}
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err

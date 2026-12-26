@@ -163,6 +163,11 @@ var imageProxy = newImageProxy(&url.URL{Scheme: "https", Host: "image.tmdb.org"}
 	ResponseHeaderTimeout: 10 * time.Second,
 })
 
+const (
+	imageOKCacheControl  = "public, max-age=604800, s-maxage=31536000, immutable"
+	image404CacheControl = "public, max-age=3600, s-maxage=86400"
+)
+
 func newImageProxy(target *url.URL, transport http.RoundTripper) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Transport: transport,
@@ -173,15 +178,24 @@ func newImageProxy(target *url.URL, transport http.RoundTripper) *httputil.Rever
 		},
 		ModifyResponse: func(res *http.Response) error {
 			res.Header.Del("Set-Cookie")
-			res.Header.Set("Cache-Control", "no-store")
+			res.Header.Del("Vary")
+			res.Header.Del("Expires")
+			switch res.StatusCode {
+			case http.StatusOK:
+				res.Header.Set("Cache-Control", imageOKCacheControl)
+			case http.StatusNotFound:
+				res.Header.Set("Cache-Control", image404CacheControl)
+			default:
+				res.Header.Set("Cache-Control", "no-store")
+			}
 			return nil
 		},
 	}
 }
 
 func imageHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
 	if !imagePath.MatchString(r.URL.Path) || r.URL.RawQuery != "" {
+		w.Header().Set("Cache-Control", "no-store")
 		http.NotFound(w, r)
 		return
 	}

@@ -47,6 +47,11 @@ type DiscoverQuery struct {
 	Page                    int
 	PageSize                int
 	IncludeArchive          bool
+	ContentClass            string
+	Released                *bool
+	IncludeAdult            bool
+	IncludeSoftcore         bool
+	Tag                     string
 }
 
 type DiscoverFacets struct {
@@ -110,7 +115,8 @@ func (h *discoverHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	useArchive := query.PersonID != 0 || query.IncludeArchive || query.KeywordName != "" || query.Page > 5 || h.meili == nil ||
 		query.OriginCountry != "" || query.ProductionCountry != "" || len(query.ProductionCountryLabels) > 0 ||
-		len(query.Genres) > 0 || query.Sort == "popular" || query.Sort == "top_rated"
+		len(query.Genres) > 0 || query.Sort == "popular" || query.Sort == "top_rated" ||
+		query.ContentClass != "" || query.Released != nil || query.IncludeAdult || query.IncludeSoftcore || query.Tag != ""
 	var result DiscoverResult
 	source := "meili"
 	if !useArchive {
@@ -173,6 +179,7 @@ func parseDiscoverQuery(values url.Values) (DiscoverQuery, error) {
 		"decade": true, "language": true, "min_imdb": true, "min_rt": true, "min_meta": true,
 		"sort": true, "page": true, "page_size": true, "include_archive": true,
 		"origin_country": true, "production_country": true, "keyword_name": true,
+		"content_class": true, "released": true, "include_adult": true, "include_softcore": true, "tag": true,
 	}
 	for key := range values {
 		if !allowed[key] {
@@ -309,6 +316,50 @@ func parseDiscoverQuery(values url.Values) (DiscoverQuery, error) {
 		if err != nil {
 			return query, errors.New("include_archive must be true or false")
 		}
+	}
+	if raw, err := discoverScalar(values, "content_class"); err != nil {
+		return query, err
+	} else if raw != "" {
+		switch raw {
+		case "feature_film", "scripted_series", "miniseries", "short_film", "compilation_video", "tv_special_or_episode", "reality_talk_news":
+			query.ContentClass = raw
+		default:
+			return query, errors.New("unsupported content_class")
+		}
+	}
+	if raw, err := discoverScalar(values, "released"); err != nil {
+		return query, err
+	} else if raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			return query, errors.New("released must be true or false")
+		}
+		query.Released = &parsed
+	}
+	if raw, err := discoverScalar(values, "include_adult"); err != nil {
+		return query, err
+	} else if raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			return query, errors.New("include_adult must be true or false")
+		}
+		query.IncludeAdult = parsed
+	}
+	if raw, err := discoverScalar(values, "include_softcore"); err != nil {
+		return query, err
+	} else if raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			return query, errors.New("include_softcore must be true or false")
+		}
+		query.IncludeSoftcore = parsed
+	}
+	if _, ok := values["tag"]; ok {
+		raw, err := discoverScalar(values, "tag")
+		if err != nil || !validEntityName(raw) {
+			return query, errors.New("tag must be valid UTF-8, non-empty, and at most 200 characters")
+		}
+		query.Tag = strings.TrimSpace(raw)
 	}
 	if int64(query.Page-1)*int64(query.PageSize) > math.MaxInt32 {
 		return query, errors.New("page offset is too large")
@@ -547,7 +598,10 @@ type postgresDiscoverRepository struct {
 	hasRevTable bool
 	countMu     sync.Mutex
 	cachedRev   int64
-	countCache  map[string]int64
+	countCache     map[string]int64
+	colsMu         sync.Mutex
+	colsChecked    bool
+	hasExtraCols   bool
 }
 
 func newPostgresDiscoverRepository(pool *pgxpool.Pool) *postgresDiscoverRepository {
@@ -674,6 +728,42 @@ func (p *postgresDiscoverRepository) resolveTotal(ctx context.Context, from, whe
 	return total, nil
 }
 
+func (p *postgresDiscoverRepository) detectExtraCols(ctx context.Context) bool {
+	p.colsMu.Lock()
+	if p.colsChecked {
+		has := p.hasExtraCols
+		p.colsMu.Unlock()
+		return has
+	}
+	p.colsMu.Unlock()
+	if p.pool == nil || ctx.Err() != nil {
+		return false
+	}
+	var count int
+	if err := p.pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns
+		WHERE table_schema='public' AND table_name='media_search_catalog'
+		  AND column_name IN ('backdrop_path','tags','collection_id','collection_name')`).Scan(&count); err != nil {
+		return false
+	}
+	has := count == 4
+	p.colsMu.Lock()
+	p.hasExtraCols = has
+	p.colsChecked = true
+	p.colsMu.Unlock()
+	return has
+}
+
+func (p *postgresDiscoverRepository) CurrentRevision(ctx context.Context) int64 {
+	if !p.detectRevisionTable(ctx) {
+		return 0
+	}
+	var rev int64
+	if err := p.pool.QueryRow(ctx, `SELECT rev FROM public.discover_catalog_revision WHERE id = 1`).Scan(&rev); err != nil {
+		return 0
+	}
+	return rev
+}
+
 func (p *postgresDiscoverRepository) Discover(ctx context.Context, query DiscoverQuery) (DiscoverResult, error) {
 	where, args, err := buildDiscoverSQLWhere(query)
 	if err != nil {
@@ -707,7 +797,11 @@ func (p *postgresDiscoverRepository) Discover(ctx context.Context, query Discove
 	if total == 0 || int64(offset) >= total {
 		return DiscoverResult{Items: []SearchHit{}, Total: total}, nil
 	}
-	const selectCols = `m.media_uid, m.media_type, m.tmdb_id, COALESCE(m.imdb_id,'') AS imdb_id, m.title, COALESCE(m.release_year,0) AS release_year, COALESCE(m.poster_path,'') AS poster_path, COALESCE(m.genres,'{}') AS genres, COALESCE(m.original_language,'') AS original_language, COALESCE(m.imdb_rating,0) AS imdb_rating, COALESCE(m.rt_score,0) AS rt_score, COALESCE(m.meta_score,0) AS meta_score, COALESCE(m.tmdb_rating,0) AS tmdb_rating, COALESCE(m.tmdb_votes,0) AS tmdb_votes, COALESCE(m.tmdb_popularity,0) AS tmdb_popularity, m.tmdb_popularity_observed_at, COALESCE(m.consensus_quality_score,0) AS consensus_quality_score, m.search_rank_score`
+	hasExtra := p.detectExtraCols(ctx)
+	selectCols := `m.media_uid, m.media_type, m.tmdb_id, COALESCE(m.imdb_id,'') AS imdb_id, m.title, COALESCE(m.release_year,0) AS release_year, COALESCE(m.poster_path,'') AS poster_path, COALESCE(m.genres,'{}') AS genres, COALESCE(m.original_language,'') AS original_language, COALESCE(m.imdb_rating,0) AS imdb_rating, COALESCE(m.rt_score,0) AS rt_score, COALESCE(m.meta_score,0) AS meta_score, COALESCE(m.tmdb_rating,0) AS tmdb_rating, COALESCE(m.tmdb_votes,0) AS tmdb_votes, COALESCE(m.tmdb_popularity,0) AS tmdb_popularity, m.tmdb_popularity_observed_at, COALESCE(m.consensus_quality_score,0) AS consensus_quality_score, m.search_rank_score, COALESCE(m.content_class,'') AS content_class, m.adult, m.softcore`
+	if hasExtra {
+		selectCols += `, COALESCE(m.backdrop_path,'') AS backdrop_path, COALESCE(m.tags,'{}') AS tags, COALESCE(m.collection_id,0) AS collection_id, COALESCE(m.collection_name,'') AS collection_name`
+	}
 	orderBy := discoverSQLSort(query.Sort) + ", m.media_uid ASC"
 	if query.Sort == "popular" && hasTitleJoin && total > 0 && total <= 45000 {
 		// Prevent Postgres from choosing a full-table index scan on
@@ -724,18 +818,24 @@ func (p *postgresDiscoverRepository) Discover(ctx context.Context, query Discove
 		return DiscoverResult{}, err
 	}
 	defer rows.Close()
-	items, err := scanDiscoverHits(rows, query.PageSize)
+	items, err := scanDiscoverHits(rows, query.PageSize, hasExtra)
 	if err != nil {
 		return DiscoverResult{}, err
 	}
 	return DiscoverResult{Items: items, Total: total}, nil
 }
 
-func scanDiscoverHits(rows pgx.Rows, capHint int) ([]SearchHit, error) {
+func scanDiscoverHits(rows pgx.Rows, capHint int, hasExtra bool) ([]SearchHit, error) {
 	items := make([]SearchHit, 0, capHint)
 	for rows.Next() {
 		var hit SearchHit
-		if err := rows.Scan(&hit.ID, &hit.MediaType, &hit.TMDBID, &hit.IMDbID, &hit.Title, &hit.ReleaseYear, &hit.PosterPath, &hit.Genres, &hit.OriginalLanguage, &hit.IMDBRating, &hit.RTScore, &hit.MetaScore, &hit.TMDBRating, &hit.TMDBVotes, &hit.TMDBPopularity, &hit.TMDBPopularityObservedAt, &hit.ConsensusQualityScore, &hit.Score); err != nil {
+		dest := []any{
+			&hit.ID, &hit.MediaType, &hit.TMDBID, &hit.IMDbID, &hit.Title, &hit.ReleaseYear, &hit.PosterPath, &hit.Genres, &hit.OriginalLanguage, &hit.IMDBRating, &hit.RTScore, &hit.MetaScore, &hit.TMDBRating, &hit.TMDBVotes, &hit.TMDBPopularity, &hit.TMDBPopularityObservedAt, &hit.ConsensusQualityScore, &hit.Score, &hit.ContentClass, &hit.Adult, &hit.Softcore,
+		}
+		if hasExtra {
+			dest = append(dest, &hit.BackdropPath, &hit.Tags, &hit.CollectionID, &hit.CollectionName)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
 		hit.Kind, hit.Tier = "media", "cold"
@@ -798,22 +898,42 @@ func discoverWantsNonScriptedTV(query DiscoverQuery) bool {
 func buildDiscoverSQLWhere(query DiscoverQuery) (string, []any, error) {
 	parts := []string{
 		"m.is_active",
-		"NOT m.adult",
-		"NOT m.softcore",
-		"NOT m.is_shadow_duplicate",
 	}
+	if !query.IncludeAdult {
+		parts = append(parts, "NOT m.adult")
+	}
+	if !query.IncludeSoftcore {
+		parts = append(parts, "NOT m.softcore")
+	}
+	parts = append(parts, "NOT m.is_shadow_duplicate")
 	if query.PersonID == 0 {
-		parts = append(parts, "m.is_released")
-		if discoverWantsNonScriptedTV(query) {
+		if query.Released != nil {
+			if *query.Released {
+				parts = append(parts, "m.is_released")
+			} else {
+				parts = append(parts, "NOT COALESCE(m.is_released, false)")
+			}
+		} else {
+			parts = append(parts, "m.is_released")
+		}
+		if query.ContentClass != "" {
+			// Handled with parameterized arg below.
+		} else if discoverWantsNonScriptedTV(query) {
 			parts = append(parts, "m.content_class IN ('feature_film', 'scripted_series', 'miniseries', 'reality_talk_news')")
 		} else {
 			parts = append(parts, "m.content_class IN ('feature_film', 'scripted_series', 'miniseries')")
 		}
 	}
-	args := make([]any, 0, 12)
+	args := make([]any, 0, 14)
 	add := func(clause string, value any) {
 		args = append(args, value)
 		parts = append(parts, fmt.Sprintf(clause, len(args)))
+	}
+	if query.ContentClass != "" {
+		add("m.content_class = $%d", query.ContentClass)
+	}
+	if query.Tag != "" {
+		add("m.tags @> ARRAY[$%d]::text[]", query.Tag)
 	}
 	if query.Type == "movie" || query.Type == "tv" {
 		add("m.media_type = $%d", query.Type)

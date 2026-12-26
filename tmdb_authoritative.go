@@ -58,6 +58,7 @@ type tmdbArtworkPath struct {
 	FileType      string
 	SourceScope   string
 	Preferred     bool
+	Rank          int
 }
 
 type tmdbArtworkGroup struct {
@@ -68,6 +69,7 @@ type tmdbArtworkGroup struct {
 	Role          string
 	SourceScope   string
 	ClearScope    bool
+	HasAlternates bool
 	Paths         []tmdbArtworkPath
 }
 
@@ -513,8 +515,12 @@ func syncTMDBTitleProjection(ctx context.Context, tx pgx.Tx, kind string, id int
 		tag, err := tx.Exec(ctx, `UPDATE public.media_search_catalog m SET imdb_id=t.imdb_id,imdb_rating=r.imdb_rating,imdb_votes=COALESCE(r.imdb_votes,0),alt_titles=COALESCE(a.titles,'{}'),tmdb_rating=t.tmdb_rating,tmdb_votes=COALESCE(t.tmdb_votes,0),tmdb_popularity=COALESCE(t.popularity,0)`+popObservedSet+`,updated_at=GREATEST(clock_timestamp(),m.updated_at+interval '1 microsecond') FROM catalog.titles t LEFT JOIN catalog.ratings r ON r.imdb_id=t.imdb_id LEFT JOIN LATERAL(SELECT array_agg(title ORDER BY ordering) titles FROM catalog.alt_titles WHERE imdb_id=t.imdb_id) a ON TRUE WHERE t.kind=$1 AND t.tmdb_id=$2 AND m.media_type=t.kind AND m.tmdb_id=t.tmdb_id AND (m.imdb_id IS DISTINCT FROM t.imdb_id OR m.imdb_rating IS DISTINCT FROM r.imdb_rating OR m.imdb_votes IS DISTINCT FROM COALESCE(r.imdb_votes,0) OR m.alt_titles IS DISTINCT FROM COALESCE(a.titles,'{}') OR m.tmdb_rating IS DISTINCT FROM t.tmdb_rating OR m.tmdb_votes IS DISTINCT FROM COALESCE(t.tmdb_votes,0) OR m.tmdb_popularity IS DISTINCT FROM COALESCE(t.popularity,0)`+popObservedCmp+`)`, kind, id)
 		return tag.RowsAffected() > 0, err
 	}
-	var hasImageLinks bool
-	if err := tx.QueryRow(ctx, `SELECT to_regclass('catalog.image_links') IS NOT NULL`).Scan(&hasImageLinks); err != nil {
+	var hasArtworkPaths bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('catalog.tmdb_artwork_paths') IS NOT NULL`).Scan(&hasArtworkPaths); err != nil {
+		return false, err
+	}
+	var hasBackdropCol bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='media_search_catalog' AND column_name='backdrop_path')`).Scan(&hasBackdropCol); err != nil {
 		return false, err
 	}
 	var hasRatingsRT, hasRatingsMeta bool
@@ -542,8 +548,18 @@ func syncTMDBTitleProjection(ctx context.Context, tx pgx.Tx, kind string, id int
 		metaCmp = "\n    m.meta_score IS DISTINCT FROM r.next_meta_score OR"
 	}
 	posterJoin := `LEFT JOIN LATERAL (SELECT NULL::text AS poster_path) p ON TRUE`
-	if hasImageLinks {
-		posterJoin = `LEFT JOIN LATERAL (SELECT i.path AS poster_path FROM catalog.image_links i WHERE i.kind=t.kind AND i.tmdb_id=t.tmdb_id AND i.role='poster' AND i.path<>'' ORDER BY (i.source='tmdb') DESC, i.rank, i.source LIMIT 1) p ON TRUE`
+	backdropJoin := `LEFT JOIN LATERAL (SELECT NULL::text AS backdrop_path) b ON TRUE`
+	if hasArtworkPaths {
+		posterJoin = `LEFT JOIN LATERAL (SELECT a.path AS poster_path FROM catalog.tmdb_artwork_paths a WHERE a.entity_kind=t.kind AND a.tmdb_id=t.tmdb_id AND a.season_number=-1 AND a.episode_number=-1 AND a.role='poster' AND a.preferred=true AND a.path<>'' ORDER BY a.observed_at DESC LIMIT 1) p ON TRUE`
+		backdropJoin = `LEFT JOIN LATERAL (SELECT a.path AS backdrop_path FROM catalog.tmdb_artwork_paths a WHERE a.entity_kind=t.kind AND a.tmdb_id=t.tmdb_id AND a.season_number=-1 AND a.episode_number=-1 AND a.role='backdrop' AND a.preferred=true AND a.path<>'' ORDER BY a.observed_at DESC LIMIT 1) b ON TRUE`
+	}
+	backdropResolvedExpr := ``
+	backdropSet := ``
+	backdropCmp := ``
+	if hasBackdropCol {
+		backdropResolvedExpr = "\n         COALESCE(s.next_backdrop_path, m.backdrop_path) AS resolved_backdrop,"
+		backdropSet = "\n    backdrop_path = r.resolved_backdrop,"
+		backdropCmp = "\n    m.backdrop_path IS DISTINCT FROM r.resolved_backdrop OR"
 	}
 	query := `
 WITH src AS (
@@ -568,7 +584,8 @@ WITH src AS (
          COALESCE(t.tmdb_votes, 0) AS next_tmdb_votes,
          GREATEST(COALESCE(t.popularity, 0), 0) AS next_popularity,
          CASE WHEN t.popularity IS NOT NULL THEN t.tmdb_api_fetched_at ELSE NULL END AS next_popularity_observed_at,
-         p.poster_path AS next_poster_path
+         p.poster_path AS next_poster_path,
+         b.backdrop_path AS next_backdrop_path
   FROM catalog.titles t
   LEFT JOIN catalog.ratings r ON r.imdb_id = t.imdb_id
   LEFT JOIN LATERAL (
@@ -581,13 +598,14 @@ WITH src AS (
     ) dedup
   ) a ON TRUE
   ` + posterJoin + `
+  ` + backdropJoin + `
   WHERE t.kind = $1 AND t.tmdb_id = $2
 ),
 computed AS (
   SELECT m.media_uid,
          s.*,
          COALESCE(s.next_release_year_from_date, s.next_year_fallback, m.release_year) AS resolved_year,
-         COALESCE(s.next_poster_path, m.poster_path) AS resolved_poster,
+         COALESCE(s.next_poster_path, m.poster_path) AS resolved_poster,` + backdropResolvedExpr + `
          (
            SELECT COALESCE(array_agg(ft ORDER BY lower(btrim(ft))), '{}'::text[])
            FROM (
@@ -646,7 +664,7 @@ SET imdb_id = r.imdb_id,
     director_names = r.next_directors,
     top_cast_names = r.next_cast,
     release_year = r.resolved_year,
-    poster_path = r.resolved_poster,
+    poster_path = r.resolved_poster,` + backdropSet + `
     imdb_rating = r.next_imdb_rating,
     imdb_votes = r.next_imdb_votes,` + rtSet + metaSet + `
     alt_titles = r.next_alt_titles,
@@ -676,7 +694,7 @@ WHERE m.media_uid = r.media_uid
     m.director_names IS DISTINCT FROM r.next_directors OR
     m.top_cast_names IS DISTINCT FROM r.next_cast OR
     m.release_year IS DISTINCT FROM r.resolved_year OR
-    m.poster_path IS DISTINCT FROM r.resolved_poster OR
+    m.poster_path IS DISTINCT FROM r.resolved_poster OR` + backdropCmp + `
     m.imdb_rating IS DISTINCT FROM r.next_imdb_rating OR
     m.imdb_votes IS DISTINCT FROM r.next_imdb_votes OR` + rtCmp + metaCmp + `
     m.alt_titles IS DISTINCT FROM r.next_alt_titles OR
@@ -1042,6 +1060,161 @@ func extractTMDBArtworkGroups(scope tmdbAuthorityScope, root map[string]json.Raw
 		}
 		return addPreferred(entity, id, sn, en, role, path)
 	}
+	addRankedAlternates := func(images map[string]json.RawMessage, arrKey, role, entity string, id int64, sn, en int) error {
+		raw, ok := images[arrKey]
+		if !ok {
+			return nil
+		}
+		var arr []json.RawMessage
+		if err := json.Unmarshal(raw, &arr); err != nil {
+			return fmt.Errorf("invalid artwork set")
+		}
+		if len(arr) == 0 {
+			return nil
+		}
+		type altCandidate struct {
+			path        tmdbArtworkPath
+			voteCount   int
+			voteAverage float64
+		}
+		k := artworkKey{entity: entity, id: id, season: sn, episode: en, role: role}
+		primaryPath := ""
+		if idx, exists := index[k]; exists && len(groups[idx].Paths) > 0 {
+			primaryPath = groups[idx].Paths[0].Path
+		}
+		seen := map[string]struct{}{}
+		candidates := make([]altCandidate, 0, len(arr))
+		for _, entry := range arr {
+			var item map[string]json.RawMessage
+			if err := json.Unmarshal(entry, &item); err != nil {
+				return err
+			}
+			var path string
+			if err := json.Unmarshal(item["file_path"], &path); err != nil || !validTMDBArtworkPath(path) {
+				return fmt.Errorf("invalid TMDB artwork path")
+			}
+			if primaryPath == "" {
+				if err := addPreferred(entity, id, sn, en, role, path); err != nil {
+					return err
+				}
+				primaryPath = path
+				continue
+			}
+			if path == primaryPath {
+				continue
+			}
+			lang := ""
+			if rawLang, ok := item["iso_639_1"]; ok && string(rawLang) != "null" {
+				var l string
+				if json.Unmarshal(rawLang, &l) == nil {
+					lang = strings.ToLower(strings.TrimSpace(l))
+				}
+			}
+			if lang != "en" && lang != "fa" && lang != "" {
+				continue
+			}
+			dedupKey := lang + "|" + path
+			if _, dup := seen[dedupKey]; dup {
+				continue
+			}
+			seen[dedupKey] = struct{}{}
+			fileType := ""
+			if dot := strings.LastIndex(path, "."); dot >= 0 {
+				fileType = strings.ToLower(path[dot+1:])
+			}
+			var widthPtr, heightPtr, vcPtr *int
+			var arPtr, vaPtr *float64
+			var vc int
+			var va float64
+			if v, ok := item["width"]; ok && string(v) != "null" {
+				var n int
+				if json.Unmarshal(v, &n) == nil && n >= 0 {
+					widthPtr = &n
+				}
+			}
+			if v, ok := item["height"]; ok && string(v) != "null" {
+				var n int
+				if json.Unmarshal(v, &n) == nil && n >= 0 {
+					heightPtr = &n
+				}
+			}
+			if v, ok := item["aspect_ratio"]; ok && string(v) != "null" {
+				var f float64
+				if json.Unmarshal(v, &f) == nil && f >= 0 && !math.IsNaN(f) && !math.IsInf(f, 0) {
+					arPtr = &f
+				}
+			}
+			if v, ok := item["vote_average"]; ok && string(v) != "null" {
+				var f float64
+				if json.Unmarshal(v, &f) == nil && f >= 0 && !math.IsNaN(f) && !math.IsInf(f, 0) {
+					vaPtr = &f
+					va = f
+				}
+			}
+			if v, ok := item["vote_count"]; ok && string(v) != "null" {
+				var n int
+				if json.Unmarshal(v, &n) == nil && n >= 0 {
+					vcPtr = &n
+					vc = n
+				}
+			}
+			candidates = append(candidates, altCandidate{
+				path: tmdbArtworkPath{
+					EntityKind:    entity,
+					TMDBID:        id,
+					SeasonNumber:  sn,
+					EpisodeNumber: en,
+					Role:          role,
+					Path:          path,
+					Language:      lang,
+					Width:         widthPtr,
+					Height:        heightPtr,
+					AspectRatio:   arPtr,
+					VoteAverage:   vaPtr,
+					VoteCount:     vcPtr,
+					FileType:      fileType,
+					SourceScope:   "images",
+					Preferred:     false,
+				},
+				voteCount:   vc,
+				voteAverage: va,
+			})
+		}
+		if idx, exists := index[k]; exists {
+			groups[idx].HasAlternates = true
+			sort.Slice(candidates, func(i, j int) bool {
+				if candidates[i].voteCount != candidates[j].voteCount {
+					return candidates[i].voteCount > candidates[j].voteCount
+				}
+				if candidates[i].voteAverage != candidates[j].voteAverage {
+					return candidates[i].voteAverage > candidates[j].voteAverage
+				}
+				return candidates[i].path.Path < candidates[j].path.Path
+			})
+			picked := make([]tmdbArtworkPath, 0, 4)
+			used := make([]bool, len(candidates))
+			for _, wantLang := range []string{"fa", "en", ""} {
+				for i, c := range candidates {
+					if !used[i] && c.path.Language == wantLang && len(picked) < 4 {
+						used[i] = true
+						picked = append(picked, c.path)
+						break
+					}
+				}
+			}
+			for i, c := range candidates {
+				if !used[i] && len(picked) < 4 {
+					used[i] = true
+					picked = append(picked, c.path)
+				}
+			}
+			for i := range picked {
+				picked[i].Rank = i + 1
+				groups[idx].Paths = append(groups[idx].Paths, picked[i])
+			}
+		}
+		return nil
+	}
 	if scope.EntityKind == "movie" || scope.EntityKind == "tv" {
 		if err := addRoot("poster_path", "poster", scope.EntityKind, scope.TMDBID, -1, -1); err != nil {
 			return nil, err
@@ -1054,10 +1227,13 @@ func extractTMDBArtworkGroups(scope tmdbAuthorityScope, root map[string]json.Raw
 			if json.Unmarshal(v, &images) != nil {
 				return nil, fmt.Errorf("invalid images section")
 			}
-			for _, pair := range [][2]string{{"posters", "poster"}, {"backdrops", "backdrop"}, {"logos", "logo"}} {
-				if err := addFirstImageFallback(images, pair[0], pair[1], scope.EntityKind, scope.TMDBID, -1, -1); err != nil {
+			for _, pair := range [][2]string{{"posters", "poster"}, {"backdrops", "backdrop"}} {
+				if err := addRankedAlternates(images, pair[0], pair[1], scope.EntityKind, scope.TMDBID, -1, -1); err != nil {
 					return nil, err
 				}
+			}
+			if err := addFirstImageFallback(images, "logos", "logo", scope.EntityKind, scope.TMDBID, -1, -1); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -1264,34 +1440,108 @@ func validTMDBArtworkPath(path string) bool {
 func reconcileTMDBArtwork(ctx context.Context, tx pgx.Tx, groups []tmdbArtworkGroup, observedAt time.Time) (int, bool, error) {
 	rows := 0
 	changed := false
+	var hasRankCol bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='catalog' AND table_name='tmdb_artwork_paths' AND column_name='rank')`).Scan(&hasRankCol); err != nil {
+		return 0, false, err
+	}
 	for _, g := range groups {
 		if len(g.Paths) == 0 {
 			continue
 		}
-		p := g.Paths[0]
-		delTag, err := tx.Exec(ctx, `DELETE FROM catalog.tmdb_artwork_paths
+		var primary *tmdbArtworkPath
+		alternates := make([]tmdbArtworkPath, 0, len(g.Paths))
+		for i := range g.Paths {
+			if g.Paths[i].Preferred {
+				if primary == nil {
+					primary = &g.Paths[i]
+				}
+			} else {
+				alternates = append(alternates, g.Paths[i])
+			}
+		}
+		if primary != nil {
+			// Demote or remove only prior preferred/root rows; never wipe ranked source_scope='images' alternates.
+			delTag, err := tx.Exec(ctx, `DELETE FROM catalog.tmdb_artwork_paths
 WHERE entity_kind=$1 AND tmdb_id=$2 AND season_number=$3 AND episode_number=$4 AND role=$5
-  AND NOT (language='' AND source_scope='' AND path=$6)`,
-			p.EntityKind, p.TMDBID, p.SeasonNumber, p.EpisodeNumber, p.Role, p.Path)
-		if err != nil {
-			return rows, changed, err
-		}
-		if delTag.RowsAffected() > 0 {
-			changed = true
-		}
-		insTag, err := tx.Exec(ctx, `INSERT INTO catalog.tmdb_artwork_paths(entity_kind,tmdb_id,season_number,episode_number,role,path,language,width,height,aspect_ratio,vote_average,vote_count,file_type,source_scope,preferred,observed_at)
+  AND (preferred = true OR (language = '' AND source_scope = ''))
+  AND NOT (language = '' AND source_scope = '' AND path = $6)`,
+				primary.EntityKind, primary.TMDBID, primary.SeasonNumber, primary.EpisodeNumber, primary.Role, primary.Path)
+			if err != nil {
+				return rows, changed, err
+			}
+			if delTag.RowsAffected() > 0 {
+				changed = true
+			}
+			var insTag interface{ RowsAffected() int64 }
+			if hasRankCol {
+				insTag, err = tx.Exec(ctx, `INSERT INTO catalog.tmdb_artwork_paths(entity_kind,tmdb_id,season_number,episode_number,role,path,language,width,height,aspect_ratio,vote_average,vote_count,file_type,source_scope,preferred,rank,observed_at)
+VALUES($1,$2,$3,$4,$5,$6,'',$7,$8,$9,$10,$11,$12,'',true,0,$13)
+ON CONFLICT(entity_kind,tmdb_id,season_number,episode_number,role,language,source_scope,path) DO UPDATE
+SET preferred=true, rank=0, observed_at=EXCLUDED.observed_at
+WHERE catalog.tmdb_artwork_paths.preferred IS DISTINCT FROM true OR catalog.tmdb_artwork_paths.rank IS DISTINCT FROM 0`,
+					primary.EntityKind, primary.TMDBID, primary.SeasonNumber, primary.EpisodeNumber, primary.Role, primary.Path,
+					primary.Width, primary.Height, primary.AspectRatio, primary.VoteAverage, primary.VoteCount, primary.FileType, observedAt)
+			} else {
+				insTag, err = tx.Exec(ctx, `INSERT INTO catalog.tmdb_artwork_paths(entity_kind,tmdb_id,season_number,episode_number,role,path,language,width,height,aspect_ratio,vote_average,vote_count,file_type,source_scope,preferred,observed_at)
 VALUES($1,$2,$3,$4,$5,$6,'',$7,$8,$9,$10,$11,$12,'',true,$13)
 ON CONFLICT(entity_kind,tmdb_id,season_number,episode_number,role,language,source_scope,path) DO UPDATE
 SET preferred=true, observed_at=EXCLUDED.observed_at
 WHERE catalog.tmdb_artwork_paths.preferred IS DISTINCT FROM true`,
-			p.EntityKind, p.TMDBID, p.SeasonNumber, p.EpisodeNumber, p.Role, p.Path,
-			p.Width, p.Height, p.AspectRatio, p.VoteAverage, p.VoteCount, p.FileType, observedAt)
-		if err != nil {
-			return rows, changed, err
+					primary.EntityKind, primary.TMDBID, primary.SeasonNumber, primary.EpisodeNumber, primary.Role, primary.Path,
+					primary.Width, primary.Height, primary.AspectRatio, primary.VoteAverage, primary.VoteCount, primary.FileType, observedAt)
+			}
+			if err != nil {
+				return rows, changed, err
+			}
+			rows++
+			if insTag.RowsAffected() > 0 {
+				changed = true
+			}
 		}
-		rows++
-		if insTag.RowsAffected() > 0 {
-			changed = true
+		if g.HasAlternates {
+			// Replace stale ranked alternates only when the incoming payload explicitly included non-empty images.
+			keepKeys := make([]string, 0, len(alternates))
+			for _, alt := range alternates {
+				keepKeys = append(keepKeys, alt.Language+"|"+alt.Path)
+			}
+			delAlt, err := tx.Exec(ctx, `DELETE FROM catalog.tmdb_artwork_paths
+WHERE entity_kind=$1 AND tmdb_id=$2 AND season_number=$3 AND episode_number=$4 AND role=$5
+  AND source_scope='images' AND preferred=false
+  AND NOT ((language || '|' || path) = ANY($6::text[]))`,
+				g.EntityKind, g.TMDBID, g.SeasonNumber, g.EpisodeNumber, g.Role, keepKeys)
+			if err != nil {
+				return rows, changed, err
+			}
+			if delAlt.RowsAffected() > 0 {
+				changed = true
+			}
+			for _, alt := range alternates {
+				var altTag interface{ RowsAffected() int64 }
+				if hasRankCol {
+					altTag, err = tx.Exec(ctx, `INSERT INTO catalog.tmdb_artwork_paths(entity_kind,tmdb_id,season_number,episode_number,role,path,language,width,height,aspect_ratio,vote_average,vote_count,file_type,source_scope,preferred,rank,observed_at)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'images',false,$14,$15)
+ON CONFLICT(entity_kind,tmdb_id,season_number,episode_number,role,language,source_scope,path) DO UPDATE
+SET preferred=false, rank=EXCLUDED.rank, width=EXCLUDED.width, height=EXCLUDED.height, aspect_ratio=EXCLUDED.aspect_ratio, vote_average=EXCLUDED.vote_average, vote_count=EXCLUDED.vote_count, observed_at=EXCLUDED.observed_at
+WHERE catalog.tmdb_artwork_paths.preferred IS DISTINCT FROM false OR catalog.tmdb_artwork_paths.rank IS DISTINCT FROM EXCLUDED.rank`,
+						alt.EntityKind, alt.TMDBID, alt.SeasonNumber, alt.EpisodeNumber, alt.Role, alt.Path, alt.Language,
+						alt.Width, alt.Height, alt.AspectRatio, alt.VoteAverage, alt.VoteCount, alt.FileType, alt.Rank, observedAt)
+				} else {
+					altTag, err = tx.Exec(ctx, `INSERT INTO catalog.tmdb_artwork_paths(entity_kind,tmdb_id,season_number,episode_number,role,path,language,width,height,aspect_ratio,vote_average,vote_count,file_type,source_scope,preferred,observed_at)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'images',false,$14)
+ON CONFLICT(entity_kind,tmdb_id,season_number,episode_number,role,language,source_scope,path) DO UPDATE
+SET preferred=false, observed_at=EXCLUDED.observed_at
+WHERE catalog.tmdb_artwork_paths.preferred IS DISTINCT FROM false`,
+						alt.EntityKind, alt.TMDBID, alt.SeasonNumber, alt.EpisodeNumber, alt.Role, alt.Path, alt.Language,
+						alt.Width, alt.Height, alt.AspectRatio, alt.VoteAverage, alt.VoteCount, alt.FileType, observedAt)
+				}
+				if err != nil {
+					return rows, changed, err
+				}
+				rows++
+				if altTag.RowsAffected() > 0 {
+					changed = true
+				}
+			}
 		}
 	}
 	return rows, changed, nil

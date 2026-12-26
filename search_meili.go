@@ -130,9 +130,17 @@ type meiliHit struct {
 	Title                 string                     `json:"title"`
 	OriginalTitle         string                     `json:"original_title"`
 	Name                  string                     `json:"name"`
+	ProfilePath           string                     `json:"profile_path"`
 	ReleaseYear           int                        `json:"release_year"`
 	PosterPath            string                     `json:"poster_path"`
+	BackdropPath          string                     `json:"backdrop_path"`
 	Genres                []string                   `json:"genres"`
+	Tags                  []string                   `json:"tags"`
+	ContentClass          string                     `json:"content_class"`
+	CollectionID          int64                      `json:"collection_id"`
+	CollectionName        string                     `json:"collection_name"`
+	Adult                 bool                       `json:"adult"`
+	Softcore              bool                       `json:"softcore"`
 	OriginalLanguage      string                     `json:"original_language"`
 	IMDbRating            *float64                   `json:"imdb_rating"`
 	RTScore               *int                       `json:"rt_score"`
@@ -247,6 +255,7 @@ func mapMeiliHits(hits []meiliHit, people bool) []SearchHit {
 			mapped.Kind = "person"
 			mapped.Title = hit.Name
 			mapped.IMDbID = hit.ID // Phase 2 uses IMDb's nm... person ID as document id.
+			mapped.ProfilePath = hit.ProfilePath
 		} else {
 			mapped.Kind = "media"
 			mapped.TMDBID = hit.TMDBID
@@ -256,7 +265,14 @@ func mapMeiliHits(hits []meiliHit, people bool) []SearchHit {
 			mapped.OriginalTitle = hit.OriginalTitle
 			mapped.ReleaseYear = hit.ReleaseYear
 			mapped.PosterPath = hit.PosterPath
+			mapped.BackdropPath = hit.BackdropPath
 			mapped.Genres = append([]string(nil), hit.Genres...)
+			mapped.Tags = append([]string(nil), hit.Tags...)
+			mapped.ContentClass = hit.ContentClass
+			mapped.CollectionID = hit.CollectionID
+			mapped.CollectionName = hit.CollectionName
+			mapped.Adult = hit.Adult
+			mapped.Softcore = hit.Softcore
 			mapped.OriginalLanguage = hit.OriginalLanguage
 			mapped.IMDBRating = float64Value(hit.IMDbRating)
 			mapped.RTScore = intValue(hit.RTScore)

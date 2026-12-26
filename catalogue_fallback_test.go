@@ -31,9 +31,10 @@ func TestCatalogueColdDetailEpisodeAndGenreFallbacks(t *testing.T) {
    imdb_id text, ordering integer, person_id text, category text, job text,
    characters text[]);
  CREATE TABLE catalog.people (person_id text, name text);
- CREATE TABLE catalog.image_links (
-   kind text, tmdb_id integer, role text, source text, rank smallint,
-   lang text, path text, checked_at timestamptz);
+ CREATE TABLE catalog.tmdb_artwork_paths (
+   entity_kind text, tmdb_id bigint, season_number integer, episode_number integer,
+   role text, path text, language text NOT NULL DEFAULT '', source_scope text NOT NULL DEFAULT '',
+   preferred boolean NOT NULL DEFAULT false, rank smallint NOT NULL DEFAULT 0, observed_at timestamptz);
 	 CREATE TABLE public.media_search_catalog (
 	   media_uid text, media_type text, tmdb_id integer, poster_path text,
 	   imdb_id text, imdb_rating real);`)
@@ -85,7 +86,9 @@ func TestCatalogueColdDetailEpisodeAndGenreFallbacks(t *testing.T) {
 	insert(`INSERT INTO catalog.credits VALUES
 	 ('tt0903747', 1, 'nm1', 'actor', NULL, NULL),
 	 ('tt0903747', 1, 'nm2', 'director', NULL, NULL)`)
-	insert(`INSERT INTO catalog.image_links VALUES ('tv',1396,'backdrop','tmdb',0,'en-US','/backdrop.jpg',now())`)
+	insert(`INSERT INTO catalog.tmdb_artwork_paths (entity_kind,tmdb_id,season_number,episode_number,role,path,language,source_scope,preferred,rank,observed_at)
+	 VALUES ('tv',1396,-1,-1,'backdrop','/backdrop.jpg','','',true,0,now()),
+	        ('tv',1396,-1,-1,'backdrop','/backdrop-alt.jpg','fa','images',false,1,now())`)
 	insert(`INSERT INTO public.media_search_catalog
 		(media_uid,media_type,tmdb_id,poster_path,imdb_id,imdb_rating) VALUES
 		('movie_550','movie',550,'/poster.jpg','tt550',NULL),
@@ -269,7 +272,7 @@ func TestCatalogueColdTVOriginCountryExposed(t *testing.T) {
 	CREATE TABLE catalog.episodes (imdb_id text, series_imdb_id text, season integer, episode integer, title text, year smallint, runtime integer);
 	CREATE TABLE catalog.credits (imdb_id text, ordering integer, person_id text, category text, job text, characters text[]);
 	CREATE TABLE catalog.people (person_id text, name text);
-	CREATE TABLE catalog.image_links (kind text, tmdb_id integer, role text, source text, rank smallint, lang text, path text, checked_at timestamptz);
+	CREATE TABLE catalog.tmdb_artwork_paths (entity_kind text, tmdb_id bigint, season_number integer, episode_number integer, role text, path text, language text NOT NULL DEFAULT '', source_scope text NOT NULL DEFAULT '', preferred boolean NOT NULL DEFAULT false, rank smallint NOT NULL DEFAULT 0, observed_at timestamptz);
 	CREATE TABLE public.media_search_catalog (media_uid text, media_type text, tmdb_id integer, poster_path text, imdb_id text, imdb_rating real);
 	INSERT INTO catalog.titles (kind, tmdb_id, imdb_id, title, original_title, original_language, overview, genres, origin_countries)
 	VALUES ('tv', 1668, 'tt0108778', 'Friends', 'Friends', 'en', 'Plot', '{Comedy}', '{US}');`)
@@ -332,5 +335,85 @@ func TestCatalogueDatabaseFallbackRejectsNonEnglishLocaleAndFiltersExtras(t *tes
 	unfiltered := filterCatalogueFallbackExtras(makeFull(), "")
 	if _, ok := unfiltered["credits"]; !ok || unfiltered["external_ids"] == nil {
 		t.Fatalf("omitted append_to_response must preserve default fallback sections: %v", unfiltered)
+	}
+}
+
+func TestCatalogueSeasonAndEpisodeFallbackHydratesStills(t *testing.T) {
+	pool := startTempPG(t)
+	ctx := context.Background()
+	_, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog;
+	CREATE TABLE catalog.titles (kind text, tmdb_id integer, imdb_id text, number_of_seasons integer);
+	CREATE TABLE catalog.episodes (series_imdb_id text, season integer, episode integer, title text, runtime integer);
+	CREATE TABLE catalog.tmdb_artwork_paths (
+		entity_kind text, tmdb_id bigint, season_number integer, episode_number integer,
+		role text, path text, language text NOT NULL DEFAULT '', source_scope text NOT NULL DEFAULT '',
+		preferred boolean NOT NULL DEFAULT false, rank smallint NOT NULL DEFAULT 0, observed_at timestamptz);
+	INSERT INTO catalog.titles VALUES ('tv', 1396, 'tt0903747', 1);
+	INSERT INTO catalog.episodes VALUES
+		('tt0903747', 1, 1, 'Pilot', 58),
+		('tt0903747', 1, 2, 'Cat''s in the Bag...', 48),
+		('tt0903747', 1, 3, '...And the Bag''s in the River', 48);
+	INSERT INTO catalog.tmdb_artwork_paths (entity_kind,tmdb_id,season_number,episode_number,role,path,preferred,observed_at) VALUES
+		('episode', 1396, 1, 1, 'still', '/pilot-old.jpg', true, '2025-01-01T00:00:00Z'),
+		('episode', 1396, 1, 1, 'still', '/pilot-preferred.jpg', true, '2026-01-01T00:00:00Z'),
+		('episode', 1396, 1, 2, 'still', '/ep2-not-preferred.jpg', false, '2026-01-01T00:00:00Z'),
+		('episode', 1396, 1, 3, 'still', '', true, '2026-01-01T00:00:00Z');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	up := &upstreamFake{status: http.StatusServiceUnavailable, body: `{}`}
+	upstream := httptest.NewServer(up)
+	defer upstream.Close()
+	s := &server{pool: pool, store: newFakeStore(), tmdb: newTmdbClient("", upstream.URL, discardLogger()), log: discardLogger(), hits: newHitMap()}
+	srv := httptest.NewServer(newMux(s))
+	defer srv.Close()
+
+	// Single episode with preferred still returns the newest preferred still_path.
+	res := get(t, srv.URL+"/api/catalogue/tv/1396/season/1/episode/1?language=en-US")
+	var epBody map[string]any
+	decodeErr := json.NewDecoder(res.Body).Decode(&epBody)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || decodeErr != nil || epBody["still_path"] != "/pilot-preferred.jpg" {
+		t.Fatalf("episode 1 still fallback: status=%d err=%v body=%v", res.StatusCode, decodeErr, epBody)
+	}
+
+	// Single episode without preferred still omits still_path.
+	res = get(t, srv.URL+"/api/catalogue/tv/1396/season/1/episode/2?language=en-US")
+	epBody = nil
+	decodeErr = json.NewDecoder(res.Body).Decode(&epBody)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || decodeErr != nil {
+		t.Fatalf("episode 2 fallback status=%d err=%v", res.StatusCode, decodeErr)
+	}
+	if _, exists := epBody["still_path"]; exists {
+		t.Fatalf("episode 2 should omit non-preferred still_path: %v", epBody)
+	}
+
+	// Season fallback batches stills: ep1 gets newest preferred, ep2 & ep3 omit still_path.
+	res = get(t, srv.URL+"/api/catalogue/tv/1396/season/1?language=en-US")
+	var seasonBody map[string]any
+	decodeErr = json.NewDecoder(res.Body).Decode(&seasonBody)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || decodeErr != nil {
+		t.Fatalf("season 1 fallback status=%d err=%v", res.StatusCode, decodeErr)
+	}
+	eps, ok := seasonBody["episodes"].([]any)
+	if !ok || len(eps) != 3 {
+		t.Fatalf("season 1 episodes: %v", seasonBody)
+	}
+	ep1 := eps[0].(map[string]any)
+	ep2 := eps[1].(map[string]any)
+	ep3 := eps[2].(map[string]any)
+	if ep1["still_path"] != "/pilot-preferred.jpg" {
+		t.Fatalf("season ep1 still_path = %v, want /pilot-preferred.jpg", ep1["still_path"])
+	}
+	if _, exists := ep2["still_path"]; exists {
+		t.Fatalf("season ep2 should omit non-preferred still_path: %v", ep2)
+	}
+	if _, exists := ep3["still_path"]; exists {
+		t.Fatalf("season ep3 should omit empty still_path: %v", ep3)
+	}
+	if up.hits.Load() != 0 {
+		t.Fatalf("season/episode fallback hit upstream %d times", up.hits.Load())
 	}
 }

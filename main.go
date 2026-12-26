@@ -34,6 +34,8 @@ type server struct {
 	ratingsURL      string
 	limits          *clientLimits
 	searchLifecycle *searchLifecycle
+	titleTablesMu   sync.Mutex
+	titleTables     titleAggregateTables
 }
 
 func newMux(s *server) *http.ServeMux {
@@ -58,30 +60,36 @@ func newMux(s *server) *http.ServeMux {
 		credits = newPostgresDiscoverRepository(s.pool)
 		discoverArchive = credits
 	}
+	var revProvider discoverRevisionProvider
+	if credits != nil {
+		revProvider = credits
+	}
 	discover := NewDiscoverHandler(meili, discoverArchive)
-	mux.Handle("GET /api/catalogue/discover/{kind}", NewCatalogueDiscoverHandler(discover))
+	mux.Handle("GET /api/catalogue/discover/{kind}", withWeakETag(NewCatalogueDiscoverHandler(discover), revProvider))
 	mux.HandleFunc("GET /api/catalogue/person/{id}/tv_credits", credits.personCredits(true))
 	mux.HandleFunc("GET /api/catalogue/person/{id}/combined_credits", credits.personCredits(false))
 	mux.HandleFunc("GET /api/catalogue/{path...}", s.catalogueHandler)
 	mux.HandleFunc("GET /api/catalogue/omdb/{$}", s.catalogueRatingsHandler)
+	mux.Handle("GET /api/title/{kind}/{id}", withWeakETag(http.HandlerFunc(s.titleAggregateHandler), nil))
 	searchH := NewSearchHandlerWithLogger(meili, cold, newColdSearchRateGate(), s.searchLifecycle, s.log)
 	if sh, ok := searchH.(*searchHandler); ok && s.monitor != nil {
 		sh.onOutcome = s.monitor.recordSearch
 	}
-	mux.Handle("GET /api/search", searchH)
+	mux.Handle("GET /api/search", withWeakETag(searchH, nil))
 	if s.searchLifecycle != nil {
 		mux.HandleFunc("POST /api/search/click", s.searchLifecycle.handleClick)
 	}
-	mux.Handle("GET /api/discover", discover)
+	mux.Handle("GET /api/discover", withWeakETag(discover, revProvider))
 	var entityRepository EntityRepository
 	if s.pool != nil {
 		entityRepository = newPostgresEntityRepository(s.pool)
 	}
-	entities := NewEntityHandler(entityRepository)
+	entities := withWeakETag(NewEntityHandler(entityRepository), nil)
 	mux.Handle("GET /api/person/{id}/filmography", entities)
 	for _, entity := range []string{"company", "network", "keyword"} {
-		mux.HandleFunc("GET /api/"+entity+"/{name}/media", func(w http.ResponseWriter, r *http.Request) {
-			r.SetPathValue("entity", entity)
+		entityName := entity
+		mux.HandleFunc("GET /api/"+entityName+"/{name}/media", func(w http.ResponseWriter, r *http.Request) {
+			r.SetPathValue("entity", entityName)
 			entities.ServeHTTP(w, r)
 		})
 	}
@@ -388,13 +396,26 @@ func (s *server) healthHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeJSON(w http.ResponseWriter, r *http.Request, status int, gz []byte, etag string, edge, browser time.Duration) {
+	cc := fmt.Sprintf("public, max-age=%d, s-maxage=%d",
+		int(browser.Seconds()), int(edge.Seconds()))
+	writeJSONWithCacheControl(w, r, status, gz, etag, cc)
+}
+
+func writeJSONWithCacheControl(w http.ResponseWriter, r *http.Request, status int, gz []byte, etag, cacheControl string) {
 	h := w.Header()
 	h.Set("Content-Type", "application/json")
+	formattedETag := ""
 	if etag != "" {
-		h.Set("ETag", `"`+etag+`"`)
+		formattedETag = `"` + etag + `"`
+		h.Set("ETag", formattedETag)
 	}
-	h.Set("Cache-Control", fmt.Sprintf("public, max-age=%d, s-maxage=%d",
-		int(browser.Seconds()), int(edge.Seconds())))
+	if cacheControl != "" {
+		h.Set("Cache-Control", cacheControl)
+	}
+	if status == http.StatusOK && formattedETag != "" && etagMatchesIfNoneMatch(r.Header.Get("If-None-Match"), formattedETag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	if containsToken(r.Header.Get("Accept-Encoding"), "gzip") {
 		h.Set("Content-Encoding", "gzip")
 		w.WriteHeader(status)

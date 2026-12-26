@@ -121,3 +121,64 @@ func TestSearchResponseAttachesTokenAndQueuesNormalizedTelemetry(t *testing.T) {
 		t.Fatalf("telemetry event=%#v", event)
 	}
 }
+
+func TestBlankAndIDShortcutQueriesSkipTelemetryLogging(t *testing.T) {
+	lifecycle := &searchLifecycle{signer: newClickTokenSigner([]byte(strings.Repeat("k", 32))), queue: make(chan lifecycleEvent, 4)}
+	repo := &fakeSearchRepository{media: []SearchHit{{ID: "movie_603", MediaType: "movie", TMDBID: 603, IMDbID: "tt0133093", Title: "The Matrix", BackdropPath: "/matrix_bg.jpg"}}}
+	h := NewSearchHandler(&fakeSearchClient{}, repo, allowCold(true), lifecycle)
+
+	// 1. ID shortcut query returns 200 OK with backdrop_path but writes 0 telemetry rows (previously logged empty query_norm='').
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/api/search?q=tt0133093&mode=full", nil))
+	if w.Code != 200 {
+		t.Fatalf("id shortcut status=%d body=%s", w.Code, w.Body.String())
+	}
+	var resp SearchResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || len(resp.Media) != 1 || resp.Media[0].BackdropPath != "/matrix_bg.jpg" {
+		t.Fatalf("id shortcut response=%+v err=%v", resp, err)
+	}
+	if len(lifecycle.queue) != 0 {
+		t.Fatalf("expected 0 telemetry rows queued for id_shortcut, got %d", len(lifecycle.queue))
+	}
+
+	// 2. Direct enqueue of whitespace-only telemetry is rejected.
+	if lifecycle.enqueue(lifecycleEvent{telemetry: &searchTelemetry{ID: "blank", QueryNorm: "   "}}) {
+		t.Fatal("blank telemetry should never be queued")
+	}
+}
+
+func TestOversizedUTF8AndPersianArabicNormalizationSearch(t *testing.T) {
+	meili := &fakeSearchClient{result: MeiliResult{Media: []SearchHit{{
+		ID: "movie_603", MediaType: "movie", TMDBID: 603, Title: "The Matrix",
+		PosterPath: "/p603.jpg", BackdropPath: "/b603.jpg", ContentClass: "feature_film", Score: 0.95,
+	}}}}
+	h := NewSearchHandler(meili, &fakeSearchRepository{}, allowCold(false))
+
+	// 300-rune Persian/Arabic + ASCII query clamps safely at UTF-8 rune boundaries and returns 200 OK JSON.
+	longQuery := "ماتريكس " + strings.Repeat("ماتریکس ", 40) + strings.Repeat("a", 100)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/api/search?q="+strings.ReplaceAll(longQuery, " ", "%20"), nil))
+	if w.Code != 200 {
+		t.Fatalf("long utf8 query status=%d body=%s", w.Code, w.Body.String())
+	}
+	var resp SearchResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("long query invalid JSON: %v", err)
+	}
+	if len(resp.Media) != 1 || resp.Media[0].BackdropPath != "/b603.jpg" {
+		t.Fatalf("expected backdrop_path in hit, got %+v", resp.Media)
+	}
+	if len(meili.queries) == 0 || !strings.HasPrefix(meili.queries[0].Query, "ماتریکس") {
+		t.Fatalf("expected Arabic yeh/kaf normalized to Persian ماتریکس, got %+v", meili.queries)
+	}
+	if len([]rune(meili.queries[0].Query)) > maxSearchQueryRunes {
+		t.Fatalf("clamped query exceeded %d runes: %d", maxSearchQueryRunes, len([]rune(meili.queries[0].Query)))
+	}
+
+	// Non-empty string made only of ZWNJ + diacritics normalizes to empty and returns 200 OK with empty arrays.
+	wEmpty := httptest.NewRecorder()
+	h.ServeHTTP(wEmpty, httptest.NewRequest("GET", "/api/search?q=%E2%80%8C%D9%8E%E2%80%8C", nil))
+	if wEmpty.Code != 200 {
+		t.Fatalf("diacritic-only query status=%d body=%s", wEmpty.Code, wEmpty.Body.String())
+	}
+}

@@ -10,15 +10,17 @@ import (
 )
 
 type entityRepoStub struct {
-	filmography EntityPage
-	media       EntityPage
-	gotPerson   string
-	gotEntity   string
-	gotLabel    string
-	gotSort     string
-	gotPage     int
-	gotSize     int
-	err         error
+	filmography   EntityPage
+	media         EntityPage
+	collection    EntityPage
+	gotPerson     string
+	gotEntity     string
+	gotLabel      string
+	gotCollection int64
+	gotSort       string
+	gotPage       int
+	gotSize       int
+	err           error
 }
 
 func (s *entityRepoStub) Filmography(_ context.Context, personID, sort string, page, pageSize int) (EntityPage, error) {
@@ -29,6 +31,11 @@ func (s *entityRepoStub) Filmography(_ context.Context, personID, sort string, p
 func (s *entityRepoStub) Media(_ context.Context, entity, label, sort string, page, pageSize int) (EntityPage, error) {
 	s.gotEntity, s.gotLabel, s.gotSort, s.gotPage, s.gotSize = entity, label, sort, page, pageSize
 	return s.media, s.err
+}
+
+func (s *entityRepoStub) Collection(_ context.Context, collectionID int64, page, pageSize int) (EntityPage, error) {
+	s.gotCollection, s.gotPage, s.gotSize = collectionID, page, pageSize
+	return s.collection, s.err
 }
 
 func entityTestMux(repo EntityRepository) *http.ServeMux {
@@ -119,7 +126,8 @@ func TestEntityRejectsInvalidInputAndUnavailableCollections(t *testing.T) {
 		{"/api/company/%20/media", http.StatusBadRequest, "invalid_entity_name"},
 		{"/api/unknown/value/media", http.StatusNotFound, "entity_not_found"},
 		{"/api/collection/value/media", http.StatusNotFound, "entity_not_found"},
-		{"/api/collection/1", http.StatusNotImplemented, "entity_unavailable"},
+		{"/api/collection/0", http.StatusBadRequest, "invalid_collection_id"},
+		{"/api/collection/abc", http.StatusBadRequest, "invalid_collection_id"},
 		{"/api/keyword/foo/media?page=0", http.StatusBadRequest, "invalid_pagination"},
 		{"/api/network/HBO/media?sort=unknown", http.StatusBadRequest, "invalid_sort"},
 	}
@@ -176,7 +184,7 @@ func TestNewMuxRegistersEntityRoutes(t *testing.T) {
 		{"/api/company/Warner%20Bros./media", http.StatusServiceUnavailable},
 		{"/api/network/HBO/media", http.StatusServiceUnavailable},
 		{"/api/keyword/time%20travel/media", http.StatusServiceUnavailable},
-		{"/api/collection/1", http.StatusNotImplemented},
+		{"/api/collection/1", http.StatusServiceUnavailable},
 	} {
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.path, nil))
@@ -193,4 +201,70 @@ func containsEntityTest(value, part string) bool {
 		}
 	}
 	return false
+}
+
+func TestEntityCollectionEndpointReturnsChronologicalItemsAnd404WhenMissing(t *testing.T) {
+	pool := startTempPG(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog;
+CREATE TABLE public.media_search_catalog (
+  media_uid text PRIMARY KEY, media_type text NOT NULL, tmdb_id integer NOT NULL,
+  imdb_id text, title text NOT NULL, release_year smallint, release_date date,
+  poster_path text, backdrop_path text, genres text[] NOT NULL DEFAULT '{}',
+  original_language text, imdb_rating real, rt_score smallint, meta_score smallint,
+  tmdb_rating real, tmdb_votes integer NOT NULL DEFAULT 0, consensus_quality_score real, search_rank_score real NOT NULL DEFAULT 0,
+  content_class text NOT NULL DEFAULT 'feature_film', tags text[] NOT NULL DEFAULT '{}',
+  collection_id bigint, collection_name text,
+  is_active boolean NOT NULL DEFAULT true, is_shadow_duplicate boolean NOT NULL DEFAULT false
+);
+INSERT INTO public.media_search_catalog
+  (media_uid, media_type, tmdb_id, imdb_id, title, release_year, release_date, poster_path, backdrop_path, genres, original_language, collection_id, collection_name, is_active, is_shadow_duplicate)
+VALUES
+  ('movie_605', 'movie', 605, 'tt0242653', 'The Matrix Revolutions', 2003, '2003-11-05', '/p3.jpg', '/b3.jpg', '{Action,Science Fiction}', 'en', 2344, 'The Matrix Collection', true, false),
+  ('movie_603', 'movie', 603, 'tt0133093', 'The Matrix', 1999, '1999-03-31', '/p1.jpg', '/b1.jpg', '{Action,Science Fiction}', 'en', 2344, 'The Matrix Collection', true, false),
+  ('movie_604', 'movie', 604, 'tt0234215', 'The Matrix Reloaded', 2003, '2003-05-15', '/p2.jpg', '/b2.jpg', '{Action,Science Fiction}', 'en', 2344, 'The Matrix Collection', true, false),
+  ('movie_9991', 'movie', 9991, NULL, 'Shadow Matrix Dup', 1999, '1999-03-31', '/px.jpg', '/bx.jpg', '{Action}', 'en', 2344, 'The Matrix Collection', true, true),
+  ('movie_9992', 'movie', 9992, NULL, 'Inactive Matrix Row', 2001, '2001-01-01', '/py.jpg', '/by.jpg', '{Action}', 'en', 2344, 'The Matrix Collection', false, false);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO catalog.tmdb_artwork_paths(entity_kind,tmdb_id,season_number,episode_number,role,path,language,source_scope,preferred,rank,observed_at)
+		VALUES ('collection',2344,-1,-1,'poster','/coll_p.jpg','','',true,0,now()),
+		       ('collection',2344,-1,-1,'backdrop','/coll_b.jpg','','',true,0,now())`); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := entityTestMux(newPostgresEntityRepository(pool))
+
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/collection/2344", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var got entityResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != 2344 || got.Entity != "collection" || got.Name != "The Matrix Collection" || got.PosterPath != "/coll_p.jpg" || got.BackdropPath != "/coll_b.jpg" || got.Total != 3 {
+		t.Fatalf("unexpected collection metadata: %+v", got)
+	}
+	if len(got.Items) != 3 || len(got.Results) != 3 {
+		t.Fatalf("expected 3 active non-shadow items, got results=%d items=%d", len(got.Results), len(got.Items))
+	}
+	// Verify chronological ordering: 1999 -> May 2003 -> Nov 2003.
+	if got.Items[0].ID != "movie_603" || got.Items[1].ID != "movie_604" || got.Items[2].ID != "movie_605" {
+		t.Fatalf("chronological order wrong: %+v", got.Items)
+	}
+	if got.Items[0].BackdropPath != "/b1.jpg" || got.Items[0].CollectionID != 2344 {
+		t.Fatalf("expected backdrop_path and collection_id on item: %+v", got.Items[0])
+	}
+
+	// Unknown collection must return 404 entity_not_found.
+	w404 := httptest.NewRecorder()
+	mux.ServeHTTP(w404, httptest.NewRequest(http.MethodGet, "/api/collection/999999", nil))
+	if w404.Code != http.StatusNotFound || !containsEntityTest(w404.Body.String(), `"code":"entity_not_found"`) {
+		t.Fatalf("unknown collection status=%d body=%s", w404.Code, w404.Body.String())
+	}
 }

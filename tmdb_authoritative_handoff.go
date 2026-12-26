@@ -318,7 +318,7 @@ AND endpoint=$5 AND locale=$6 AND scope_key=$7`, sc.EntityKind, sc.TMDBID,
 		gz, _ = withCatalogueIMDbRating(gz, s.currentCatalogueIMDbRating(r.Context(), kind, id))
 	}
 	sum := sha256.Sum256(gz)
-	writeJSON(w, r, http.StatusOK, gz, hex.EncodeToString(sum[:]), 0, 0)
+	writeJSONWithCacheControl(w, r, http.StatusOK, gz, hex.EncodeToString(sum[:]), catalogueTitleCacheControl)
 	_ = fetchedAt // retained by the durable record for provenance and freshness ordering.
 	return true
 }

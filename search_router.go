@@ -46,7 +46,15 @@ type SearchHit struct {
 	Title                    string     `json:"title"`
 	ReleaseYear              int        `json:"release_year,omitempty"`
 	PosterPath               string     `json:"poster_path,omitempty"`
+	BackdropPath             string     `json:"backdrop_path,omitempty"`
+	ProfilePath              string     `json:"profile_path,omitempty"`
 	Genres                   []string   `json:"genres,omitempty"`
+	Tags                     []string   `json:"tags,omitempty"`
+	ContentClass             string     `json:"content_class,omitempty"`
+	CollectionID             int64      `json:"collection_id,omitempty"`
+	CollectionName           string     `json:"collection_name,omitempty"`
+	Adult                    bool       `json:"adult,omitempty"`
+	Softcore                 bool       `json:"softcore,omitempty"`
 	OriginalLanguage         string     `json:"original_language,omitempty"`
 	IMDBRating               float64    `json:"imdb_rating,omitempty"`
 	RTScore                  int        `json:"rt_score,omitempty"`
@@ -142,10 +150,12 @@ type searchHandler struct {
 }
 
 type searchOptions struct {
-	mode        SearchMode
-	typeFilter  SearchType
-	includeCold bool
-	limit       int
+	mode            SearchMode
+	typeFilter      SearchType
+	includeCold     bool
+	includeAdult    bool
+	includeSoftcore bool
+	limit           int
 }
 
 func (h *searchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -154,9 +164,20 @@ func (h *searchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		searchError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	query, err := ParseSearchQuery(r.URL.Query().Get("q"))
-	if err != nil || query.Raw == "" {
+	rawQ := r.URL.Query().Get("q")
+	query, err := ParseSearchQuery(rawQ)
+	if err != nil {
 		searchError(w, http.StatusBadRequest, "q is required and must be valid")
+		return
+	}
+	if query.Raw == "" {
+		// Literally missing/blank q returns 400; non-empty input (e.g. long
+		// diacritics/ZWNJ string) that normalizes to empty returns 200 OK empty hits.
+		if strings.TrimSpace(rawQ) == "" {
+			searchError(w, http.StatusBadRequest, "q is required and must be valid")
+			return
+		}
+		writeSearchJSON(w, http.StatusOK, SearchResponse{Media: []SearchHit{}, People: []SearchHit{}, CanDeepSearch: false})
 		return
 	}
 	options, err := parseSearchOptions(r)
@@ -174,6 +195,19 @@ func (h *searchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		tierUsed = "id_shortcut"
 	}
 	writeSuccess := func() {
+		if (!options.includeAdult || !options.includeSoftcore) && len(response.Media) > 0 {
+			filtered := response.Media[:0]
+			for _, hit := range response.Media {
+				if hit.Adult && !options.includeAdult {
+					continue
+				}
+				if hit.Softcore && !options.includeSoftcore {
+					continue
+				}
+				filtered = append(filtered, hit)
+			}
+			response.Media = filtered
+		}
 		if tierUsed != "id_shortcut" && coldSucceeded {
 			tierUsed = "cold"
 		}
@@ -188,14 +222,16 @@ func (h *searchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					response.Media[i].ClickToken = token
 				}
 			}
-			normalized := query.Query
+			normalized := strings.TrimSpace(query.Query)
 			if query.ID.Kind != SearchIDNone {
 				normalized = ""
 			}
-			event := searchTelemetry{ID: queryID, QueryNorm: normalized, Mode: options.mode, TierUsed: tierUsed,
-				HotHitCount: hotCount, ResultCount: len(response.Media) + len(response.People), TopScore: topScore,
-				LatencyMS: time.Since(started).Milliseconds()}
-			h.lifecycle.enqueue(lifecycleEvent{telemetry: &event})
+			if normalized != "" {
+				event := searchTelemetry{ID: queryID, QueryNorm: normalized, Mode: options.mode, TierUsed: tierUsed,
+					HotHitCount: hotCount, ResultCount: len(response.Media) + len(response.People), TopScore: topScore,
+					LatencyMS: time.Since(started).Milliseconds()}
+				h.lifecycle.enqueue(lifecycleEvent{telemetry: &event})
+			}
 		}
 		writeSearchJSON(w, http.StatusOK, response)
 	}
@@ -351,6 +387,20 @@ func parseSearchOptions(r *http.Request) (searchOptions, error) {
 			return o, errors.New("include_cold must be a boolean")
 		}
 		o.includeCold = parsed
+	}
+	if value := q.Get("include_adult"); value != "" {
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return o, errors.New("include_adult must be a boolean")
+		}
+		o.includeAdult = parsed
+	}
+	if value := q.Get("include_softcore"); value != "" {
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return o, errors.New("include_softcore must be a boolean")
+		}
+		o.includeSoftcore = parsed
 	}
 	if value := q.Get("limit"); value != "" {
 		limit, err := strconv.Atoi(value)
@@ -892,7 +942,7 @@ func distinctiveSearchTokens(query string) []string {
 }
 
 func normalizeSearchPhrase(input string) string {
-	decomposed := norm.NFD.String(strings.TrimSpace(input))
+	decomposed := norm.NFD.String(strings.TrimSpace(normalizePersianArabic(input)))
 	var b strings.Builder
 	b.Grow(len(decomposed))
 	space := false

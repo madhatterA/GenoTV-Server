@@ -419,3 +419,113 @@ func TestCataloguePersonFilter(t *testing.T) {
 		}
 	}
 }
+
+func TestCatalogueDiscoverCacheHeadersAndWeakETag(t *testing.T) {
+	discover := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"tmdb_id":550,"title":"Fight Club","release_year":1999}],"total":1,"page":1,"page_size":20}`))
+	})
+	handler := withWeakETag(NewCatalogueDiscoverHandler(discover), nil)
+	const wantCache = "public, max-age=300, s-maxage=1800, stale-while-revalidate=3600"
+
+	// Public 200 OK GET emits edge Cache-Control, Vary: Accept-Encoding, and weak ETag.
+	req := httptest.NewRequest(http.MethodGet, "/api/catalogue/discover/movie?page=1&include_adult=false", nil)
+	req.SetPathValue("kind", "movie")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != wantCache {
+		t.Fatalf("Cache-Control = %q, want %q", got, wantCache)
+	}
+	if got := rec.Header().Get("Vary"); got != "Accept-Encoding" {
+		t.Fatalf("Vary = %q, want Accept-Encoding", got)
+	}
+	etag := rec.Header().Get("ETag")
+	if !strings.HasPrefix(etag, `W/"`) {
+		t.Fatalf("ETag = %q, want weak ETag", etag)
+	}
+
+	// Conditional request with matching If-None-Match returns 304 Not Modified.
+	cond := httptest.NewRequest(http.MethodGet, "/api/catalogue/discover/movie?page=1&include_adult=false", nil)
+	cond.SetPathValue("kind", "movie")
+	cond.Header.Set("If-None-Match", etag)
+	condRec := httptest.NewRecorder()
+	handler.ServeHTTP(condRec, cond)
+	if condRec.Code != http.StatusNotModified {
+		t.Fatalf("conditional status = %d, want 304", condRec.Code)
+	}
+	if got := condRec.Header().Get("Cache-Control"); got != wantCache {
+		t.Fatalf("304 Cache-Control = %q, want %q", got, wantCache)
+	}
+	if got := condRec.Header().Get("ETag"); got != etag {
+		t.Fatalf("304 ETag = %q, want %q", got, etag)
+	}
+
+	// Public HEAD request also emits edge Cache-Control.
+	headReq := httptest.NewRequest(http.MethodHead, "/api/catalogue/discover/movie?page=1", nil)
+	headReq.SetPathValue("kind", "movie")
+	headRec := httptest.NewRecorder()
+	handler.ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusOK || headRec.Header().Get("Cache-Control") != wantCache {
+		t.Fatalf("HEAD status=%d Cache-Control=%q", headRec.Code, headRec.Header().Get("Cache-Control"))
+	}
+
+	// Adult, softcore, authenticated, and cookie-bearing requests must stay no-store.
+	for _, tc := range []struct {
+		name    string
+		target  string
+		headers map[string]string
+	}{
+		{"adult", "/api/catalogue/discover/movie?include_adult=true", nil},
+		{"softcore", "/api/catalogue/discover/movie?include_softcore=true", nil},
+		{"authorization", "/api/catalogue/discover/movie?page=1", map[string]string{"Authorization": "Bearer token"}},
+		{"cookie", "/api/catalogue/discover/movie?page=1", map[string]string{"Cookie": "session=abc"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			r.SetPathValue("kind", "movie")
+			for k, v := range tc.headers {
+				r.Header.Set(k, v)
+			}
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", w.Code)
+			}
+			if got := w.Header().Get("Cache-Control"); got != "no-store" {
+				t.Fatalf("Cache-Control = %q, want no-store", got)
+			}
+		})
+	}
+
+	// Error paths (400, 404, upstream 503) must stay no-store.
+	errHandler := withWeakETag(NewCatalogueDiscoverHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"down"}`))
+	})), nil)
+	for _, tc := range []struct {
+		name       string
+		target     string
+		kind       string
+		wantStatus int
+	}{
+		{"bad_request", "/api/catalogue/discover/movie?with_genres=999999", "movie", http.StatusBadRequest},
+		{"not_found", "/api/catalogue/discover/invalid", "invalid", http.StatusNotFound},
+		{"upstream_503", "/api/catalogue/discover/movie?page=1", "movie", http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			r.SetPathValue("kind", tc.kind)
+			w := httptest.NewRecorder()
+			errHandler.ServeHTTP(w, r)
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", w.Code, tc.wantStatus)
+			}
+			if got := w.Header().Get("Cache-Control"); got != "no-store" {
+				t.Fatalf("Cache-Control = %q, want no-store", got)
+			}
+		})
+	}
+}

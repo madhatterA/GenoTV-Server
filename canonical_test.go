@@ -40,20 +40,45 @@ func TestAppSettingsAllowed(t *testing.T) {
 		}
 		return
 	}
+	settingKey := regexp.MustCompile(`'([a-z_]+(?:\.(?:gte|lte))?)':`)
+	searchSettings := map[string]bool{
+		"q": true, "mode": true, "type": true, "limit": true,
+		"include_cold": true, "include_adult": true, "include_softcore": true,
+	}
+	remaining := string(src)
 	const searchCall = "_get('/api/search', {"
-	cataloguePrefix, searchSuffix, found := strings.Cut(string(src), searchCall)
-	searchArgs, catalogueSuffix, closed := strings.Cut(searchSuffix, "}")
-	if !found || !closed {
+	searchCount := 0
+	for {
+		prefix, rest, found := strings.Cut(remaining, searchCall)
+		if !found {
+			break
+		}
+		searchArgs, suffix, closed := strings.Cut(rest, "}")
+		if !closed {
+			t.Fatal("unterminated GenoMeta search arguments block")
+		}
+		searchCount++
+		for _, match := range settingKey.FindAllStringSubmatch(searchArgs, -1) {
+			if !searchSettings[match[1]] {
+				t.Errorf("app search sends unsupported setting %q", match[1])
+			}
+		}
+		remaining = prefix + suffix
+	}
+	if searchCount == 0 {
 		t.Fatal("could not locate the GenoMeta search arguments")
 	}
-	settingKey := regexp.MustCompile(`'([a-z_]+(?:\.(?:gte|lte))?)':`)
-	searchSettings := map[string]bool{"q": true, "mode": true, "type": true, "limit": true, "include_cold": true}
-	for _, match := range settingKey.FindAllStringSubmatch(searchArgs, -1) {
-		if !searchSettings[match[1]] {
-			t.Errorf("app search sends unsupported setting %q", match[1])
+	// Strip first-party /api/title/{kind}/{id} aggregate calls and validate their params.
+	titleCallRe := regexp.MustCompile(`_get\('/api/title/(?:movie|tv)/\$id',\s*\{([^}]*)\}\)`)
+	titleAggregateSettings := map[string]bool{"lang": true}
+	for _, m := range titleCallRe.FindAllStringSubmatch(remaining, -1) {
+		for _, km := range settingKey.FindAllStringSubmatch(m[1], -1) {
+			if !titleAggregateSettings[km[1]] {
+				t.Errorf("app title aggregate sends unsupported setting %q", km[1])
+			}
 		}
 	}
-	catalogueSource := cataloguePrefix + catalogueSuffix
+	catalogueSource := titleCallRe.ReplaceAllString(remaining, "")
 	// `'$date.gte': ...` interpolates to primary_release_date/first_air_date.
 	dateRe := regexp.MustCompile(`'\$date\.(gte|lte)':`)
 	// `crew ? 'with_crew' : 'with_cast':` — the ternary key needs its own scan.
@@ -71,8 +96,21 @@ func TestAppSettingsAllowed(t *testing.T) {
 	}
 	// App-local row field, merged into a local map, never sent to _get.
 	delete(seen, "origin_country")
-	// This setting belongs to the strict catalogue Discover translator, not the global /3 gate.
-	delete(seen, "keyword_name")
+	// These settings belong to the strict catalogue Discover translator (/3/discover/{kind}),
+	// not the global /3 TMDB proxy gate; verify the Discover translator accepts each of them.
+	discoverOnly := map[string]string{
+		"keyword_name":     "greek mythology",
+		"content_class":    "short_film",
+		"released":         "false",
+		"tag":              "time travel",
+		"include_softcore": "false",
+	}
+	for k, sample := range discoverOnly {
+		delete(seen, k)
+		if _, err := translateCatalogueDiscoverQuery("movie", url.Values{k: {sample}}); err != nil {
+			t.Errorf("catalogue Discover translator refused app setting %q=%q: %v", k, sample, err)
+		}
+	}
 	if len(seen) < 10 {
 		t.Fatalf("only %d settings extracted from the Dart file; the test is broken", len(seen))
 	}

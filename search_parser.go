@@ -39,15 +39,64 @@ type ParsedSearchQuery struct {
 	ID    SearchID `json:"id,omitempty"`
 }
 
-// ParseSearchQuery normalizes a user query and extracts only unambiguous IDs
+// normalizePersianArabic unifies Arabic/Persian character variants (ي/ى -> ی,
+// ك -> ک), strips Arabic diacritics/tatweel, turns ZWNJ into space, and maps
+// Persian/Arabic-Indic digits to ASCII digits so Meilisearch and Go queries
+// match identically without mutating stored canonical display titles.
+func normalizePersianArabic(input string) string {
+	if input == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(input))
+	for _, r := range input {
+		switch {
+		case r == '\u064a' || r == '\u0649': // Arabic yeh / alef maksura -> Persian yeh
+			b.WriteRune('\u06cc')
+		case r == '\u0643': // Arabic kaf -> Persian kaf
+			b.WriteRune('\u06a9')
+		case r == '\u0640': // Tatweel / kashida
+			continue
+		case r == '\u200c' || r == '\u200d' || r == '\u200e' || r == '\u200f': // ZWNJ / ZWJ / direction marks
+			b.WriteByte(' ')
+		case (r >= '\u0610' && r <= '\u061a') || (r >= '\u064b' && r <= '\u065f') || r == '\u0670': // Arabic/Persian diacritics
+			continue
+		case r >= '\u06f0' && r <= '\u06f9': // Extended Arabic-Indic (Persian) digits
+			b.WriteByte(byte('0' + (r - '\u06f0')))
+		case r >= '\u0660' && r <= '\u0669': // Arabic-Indic digits
+			b.WriteByte(byte('0' + (r - '\u0660')))
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// clampUTF8Runes safely truncates input to at most maxRunes valid Unicode runes
+// without ever splitting a multibyte UTF-8 sequence.
+func clampUTF8Runes(input string, maxRunes int) string {
+	if maxRunes <= 0 || input == "" {
+		return ""
+	}
+	clean := strings.ToValidUTF8(input, "")
+	if utf8.RuneCountInString(clean) <= maxRunes {
+		return clean
+	}
+	runes := []rune(clean)
+	return strings.TrimSpace(string(runes[:maxRunes]))
+}
+
+// ParseSearchQuery normalizes a user query (including Persian/Arabic script
+// unification and UTF-8 rune-safe clamping) and extracts only unambiguous IDs
 // and plausible trailing release years.
 func ParseSearchQuery(input string) (ParsedSearchQuery, error) {
-	raw := strings.Join(strings.Fields(input), " ")
-	if utf8.RuneCountInString(raw) > maxSearchQueryRunes {
-		runes := []rune(raw)
-		raw = string(runes[:maxSearchQueryRunes])
-	}
+	sanitized := normalizePersianArabic(strings.ToValidUTF8(input, ""))
+	raw := strings.Join(strings.Fields(sanitized), " ")
+	raw = clampUTF8Runes(raw, maxSearchQueryRunes)
 	parsed := ParsedSearchQuery{Raw: raw, Query: raw}
+	if raw == "" {
+		return parsed, nil
+	}
 	if searchIMDbIDRE.MatchString(raw) {
 		parsed.ID = SearchID{Kind: SearchIDIMDb, IMDb: strings.ToLower(raw)}
 		parsed.Query = ""

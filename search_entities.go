@@ -25,24 +25,33 @@ var imdbPersonIDPattern = regexp.MustCompile(`^nm[0-9]{7,10}$`)
 var errEntityNotFound = errors.New("entity not found")
 
 type EntityPage struct {
-	Results []SearchHit            `json:"results"`
-	Groups  map[string][]SearchHit `json:"groups,omitempty"`
-	Total   int64                  `json:"total"`
+	ID           int64                  `json:"id,omitempty"`
+	Name         string                 `json:"name,omitempty"`
+	PosterPath   string                 `json:"poster_path,omitempty"`
+	BackdropPath string                 `json:"backdrop_path,omitempty"`
+	Results      []SearchHit            `json:"results"`
+	Groups       map[string][]SearchHit `json:"groups,omitempty"`
+	Total        int64                  `json:"total"`
 }
 
 type EntityRepository interface {
 	Filmography(context.Context, string, string, int, int) (EntityPage, error)
 	Media(context.Context, string, string, string, int, int) (EntityPage, error)
+	Collection(context.Context, int64, int, int) (EntityPage, error)
 }
 
 type entityResponse struct {
-	Entity   string                 `json:"entity"`
-	Name     string                 `json:"name"`
-	Results  []SearchHit            `json:"results,omitempty"`
-	Groups   map[string][]SearchHit `json:"groups,omitempty"`
-	Total    int64                  `json:"total"`
-	Page     int                    `json:"page"`
-	PageSize int                    `json:"page_size"`
+	ID           int64                  `json:"id,omitempty"`
+	Entity       string                 `json:"entity"`
+	Name         string                 `json:"name"`
+	PosterPath   string                 `json:"poster_path,omitempty"`
+	BackdropPath string                 `json:"backdrop_path,omitempty"`
+	Results      []SearchHit            `json:"results,omitempty"`
+	Items        []SearchHit            `json:"items,omitempty"`
+	Groups       map[string][]SearchHit `json:"groups,omitempty"`
+	Total        int64                  `json:"total"`
+	Page         int                    `json:"page"`
+	PageSize     int                    `json:"page_size"`
 }
 
 type entityError struct {
@@ -62,12 +71,53 @@ func (h *entityHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/collection/") && r.PathValue("entity") == "" {
-		id := r.PathValue("id")
-		if !allDigits(id) || strings.Trim(id, "0") == "" {
+		rawID := r.PathValue("id")
+		if !allDigits(rawID) || strings.Trim(rawID, "0") == "" {
 			writeEntityError(w, http.StatusBadRequest, "invalid_collection_id", "collection id must be a positive integer")
 			return
 		}
-		writeEntityError(w, http.StatusNotImplemented, "entity_unavailable", "collection pages are unavailable because this catalog has no collection projection")
+		collectionID, convErr := strconv.ParseInt(rawID, 10, 64)
+		if convErr != nil || collectionID <= 0 {
+			writeEntityError(w, http.StatusBadRequest, "invalid_collection_id", "collection id must be a positive integer")
+			return
+		}
+		page, pageSize, _, optErr := parseEntityOptions(r)
+		if optErr != nil {
+			writeEntityError(w, http.StatusBadRequest, optErr.code, optErr.message)
+			return
+		}
+		if h.repo == nil {
+			writeEntityError(w, http.StatusServiceUnavailable, "entity_backend_unavailable", "entity search backend unavailable")
+			return
+		}
+		result, repoErr := h.repo.Collection(r.Context(), collectionID, page, pageSize)
+		if repoErr != nil {
+			if errors.Is(repoErr, errEntityNotFound) {
+				writeEntityError(w, http.StatusNotFound, "entity_not_found", "collection id not found in catalog")
+				return
+			}
+			writeEntityError(w, http.StatusServiceUnavailable, "entity_backend_unavailable", "entity search backend unavailable")
+			return
+		}
+		if result.Results == nil {
+			result.Results = []SearchHit{}
+		}
+		name := result.Name
+		if name == "" {
+			name = rawID
+		}
+		writeEntityJSON(w, http.StatusOK, entityResponse{
+			ID:           collectionID,
+			Entity:       "collection",
+			Name:         name,
+			PosterPath:   result.PosterPath,
+			BackdropPath: result.BackdropPath,
+			Results:      result.Results,
+			Items:        result.Results,
+			Total:        result.Total,
+			Page:         page,
+			PageSize:     pageSize,
+		})
 		return
 	}
 	page, pageSize, sort, err := parseEntityOptions(r)
@@ -278,6 +328,68 @@ func (p *postgresEntityRepository) Media(ctx context.Context, entity, label, sor
 		return EntityPage{}, err
 	}
 	return EntityPage{Results: items, Total: total}, nil
+}
+
+func (p *postgresEntityRepository) Collection(ctx context.Context, collectionID int64, page, pageSize int) (EntityPage, error) {
+	var total int64
+	var collectionName string
+	err := p.pool.QueryRow(ctx, `SELECT count(*), COALESCE(max(NULLIF(collection_name, '')), '')
+		FROM public.media_search_catalog
+		WHERE collection_id = $1 AND is_active AND NOT is_shadow_duplicate`, collectionID).Scan(&total, &collectionName)
+	if err != nil {
+		return EntityPage{}, err
+	}
+	if total == 0 {
+		return EntityPage{}, errEntityNotFound
+	}
+	var posterPath, backdropPath string
+	var hasArt bool
+	if err := p.pool.QueryRow(ctx, `SELECT to_regclass('catalog.tmdb_artwork_paths') IS NOT NULL`).Scan(&hasArt); err == nil && hasArt {
+		_ = p.pool.QueryRow(ctx, `SELECT
+			COALESCE((SELECT path FROM catalog.tmdb_artwork_paths WHERE entity_kind='collection' AND tmdb_id=$1 AND season_number=-1 AND episode_number=-1 AND role='poster' AND preferred=true ORDER BY observed_at DESC LIMIT 1), ''),
+			COALESCE((SELECT path FROM catalog.tmdb_artwork_paths WHERE entity_kind='collection' AND tmdb_id=$1 AND season_number=-1 AND episode_number=-1 AND role='backdrop' AND preferred=true ORDER BY observed_at DESC LIMIT 1), '')`, collectionID).Scan(&posterPath, &backdropPath)
+	}
+	rows, err := p.pool.Query(ctx, `SELECT m.media_uid, m.media_type, m.tmdb_id, COALESCE(m.imdb_id,''), m.title,
+		COALESCE(m.release_year,0), COALESCE(m.poster_path,''), COALESCE(m.backdrop_path,''), COALESCE(m.genres,'{}'),
+		COALESCE(m.original_language,''), COALESCE(m.imdb_rating,0), COALESCE(m.rt_score,0),
+		COALESCE(m.meta_score,0), COALESCE(m.tmdb_rating,0), COALESCE(m.consensus_quality_score,0),
+		m.search_rank_score, COALESCE(m.content_class,''), COALESCE(m.tags,'{}'),
+		COALESCE(m.collection_id,0), COALESCE(m.collection_name,'')
+		FROM public.media_search_catalog m
+		WHERE m.collection_id = $1 AND m.is_active AND NOT m.is_shadow_duplicate
+		ORDER BY m.release_year ASC NULLS LAST, m.release_date ASC NULLS LAST, m.media_uid ASC
+		LIMIT $2 OFFSET $3`, collectionID, pageSize, (page-1)*pageSize)
+	if err != nil {
+		return EntityPage{}, err
+	}
+	defer rows.Close()
+	items := make([]SearchHit, 0, pageSize)
+	for rows.Next() {
+		var hit SearchHit
+		if err := rows.Scan(
+			&hit.ID, &hit.MediaType, &hit.TMDBID, &hit.IMDbID, &hit.Title,
+			&hit.ReleaseYear, &hit.PosterPath, &hit.BackdropPath, &hit.Genres,
+			&hit.OriginalLanguage, &hit.IMDBRating, &hit.RTScore,
+			&hit.MetaScore, &hit.TMDBRating, &hit.ConsensusQualityScore,
+			&hit.Score, &hit.ContentClass, &hit.Tags,
+			&hit.CollectionID, &hit.CollectionName,
+		); err != nil {
+			return EntityPage{}, err
+		}
+		hit.Kind, hit.Tier = "media", "cold"
+		items = append(items, hit)
+	}
+	if err := rows.Err(); err != nil {
+		return EntityPage{}, err
+	}
+	return EntityPage{
+		ID:           collectionID,
+		Name:         collectionName,
+		PosterPath:   posterPath,
+		BackdropPath: backdropPath,
+		Results:      items,
+		Total:        total,
+	}, nil
 }
 
 func entityLabelColumn(entity string) (string, bool) {

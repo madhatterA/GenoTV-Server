@@ -128,6 +128,9 @@ func newSearchLifecycle(pool *pgxpool.Pool, log *slog.Logger) (*searchLifecycle,
 }
 
 func (l *searchLifecycle) enqueue(event lifecycleEvent) bool {
+	if event.telemetry != nil && strings.TrimSpace(event.telemetry.QueryNorm) == "" {
+		return false
+	}
 	select {
 	case l.queue <- event:
 		return true
@@ -180,11 +183,15 @@ func (l *searchLifecycle) run(ctx context.Context) {
 }
 
 func (l *searchLifecycle) recordSearch(ctx context.Context, event searchTelemetry) error {
+	queryNorm := strings.TrimSpace(event.QueryNorm)
+	if queryNorm == "" {
+		return nil
+	}
 	_, err := l.pool.Exec(ctx, `INSERT INTO public.search_query_log
 		(search_id, query_norm, mode, tier_used, hot_hit_count, result_count, top_ranking_score, total_latency_ms, clicked_uid)
 		SELECT $1,$2,$3,$4,$5,$6,$7,$8,
 		       (SELECT media_uid FROM public.search_click_events WHERE search_id=$1 ORDER BY created_at LIMIT 1)
-		ON CONFLICT (search_id) DO NOTHING`, event.ID, event.QueryNorm, string(event.Mode), event.TierUsed,
+		ON CONFLICT (search_id) DO NOTHING`, event.ID, queryNorm, string(event.Mode), event.TierUsed,
 		event.HotHitCount, event.ResultCount, event.TopScore, event.LatencyMS)
 	return err
 }

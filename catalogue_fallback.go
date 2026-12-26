@@ -107,9 +107,23 @@ func (s *server) serveCatalogueTitle(w http.ResponseWriter, r *http.Request, kin
 		COALESCE(t.networks,'{}'), COALESCE(t.created_by,'{}'),
 		COALESCE(t.directors,'{}'), COALESCE(t.writers,'{}'), COALESCE(t.cast_names,'{}'), t.status, t.type,
 		t.tagline, t.homepage, t.budget, t.revenue, t.adult, t.in_production,
-		t.number_of_episodes, t.tmdb_votes, m.poster_path,
-		(SELECT i.path FROM catalog.image_links i WHERE i.kind=t.kind AND i.tmdb_id=t.tmdb_id
-		 AND i.role='backdrop' ORDER BY i.rank LIMIT 1), t.popularity, t.tmdb_rating,
+		t.number_of_episodes, t.tmdb_votes,
+		COALESCE(
+			m.poster_path,
+			(SELECT a.path FROM catalog.tmdb_artwork_paths a
+			 WHERE a.entity_kind=t.kind AND a.tmdb_id=t.tmdb_id
+			   AND a.season_number=-1 AND a.episode_number=-1
+			   AND a.role='poster' AND a.preferred=true
+			 ORDER BY a.observed_at DESC LIMIT 1)
+		),
+		COALESCE(
+			NULLIF(to_jsonb(m)->>'backdrop_path', ''),
+			(SELECT a.path FROM catalog.tmdb_artwork_paths a
+			 WHERE a.entity_kind=t.kind AND a.tmdb_id=t.tmdb_id
+			   AND a.season_number=-1 AND a.episode_number=-1
+			   AND a.role='backdrop' AND a.preferred=true
+			 ORDER BY a.observed_at DESC LIMIT 1)
+		), t.popularity, t.tmdb_rating,
 		t.runtime, t.number_of_seasons, round(m.imdb_rating::numeric,1)::double precision,
 		COALESCE(to_jsonb(t)->'origin_countries', '[]'::jsonb)
 		FROM catalog.titles t LEFT JOIN public.media_search_catalog m
@@ -422,6 +436,9 @@ func (s *server) serveCatalogueEpisode(w http.ResponseWriter, r *http.Request, r
 	if runtime != nil {
 		body["runtime"] = *runtime
 	}
+	if stills := s.catalogueEpisodeStills(r.Context(), id, season, []int32{int32(episode)}); stills[episode] != "" {
+		body["still_path"] = stills[episode]
+	}
 	writeCatalogueFallback(w, body)
 	return true
 }
@@ -569,6 +586,7 @@ func (s *server) serveCatalogueSeason(w http.ResponseWriter, r *http.Request, ra
 	}
 	defer rows.Close()
 	episodes := make([]map[string]any, 0)
+	epNumbers := make([]int32, 0)
 	for rows.Next() {
 		var number int
 		var name *string
@@ -578,6 +596,9 @@ func (s *server) serveCatalogueSeason(w http.ResponseWriter, r *http.Request, ra
 				s.log.Error("catalogue season fallback scan failed", "id", id, "season", season, "err", err)
 			}
 			return unavailable()
+		}
+		if number >= 0 {
+			epNumbers = append(epNumbers, int32(number))
 		}
 		episodes = append(episodes, catalogueEpisodeResponse(season, number, name, runtime))
 	}
@@ -593,10 +614,55 @@ func (s *server) serveCatalogueSeason(w http.ResponseWriter, r *http.Request, ra
 		}
 		return unavailable()
 	}
+	if stills := s.catalogueEpisodeStills(r.Context(), id, season, epNumbers); len(stills) > 0 {
+		for _, ep := range episodes {
+			if en, ok := ep["episode_number"].(int); ok {
+				if path := stills[en]; path != "" {
+					ep["still_path"] = path
+				}
+			}
+		}
+	}
 	writeCatalogueFallback(w, map[string]any{
 		"season_number": season, "name": seasonName(season), "episodes": episodes,
 	})
 	return true
+}
+
+func (s *server) catalogueEpisodeStills(ctx context.Context, tmdbID, season int, epNumbers []int32) map[int]string {
+	if s.pool == nil || len(epNumbers) == 0 || season < 0 {
+		return nil
+	}
+	sRows, err := s.pool.Query(ctx, `SELECT DISTINCT ON (episode_number) episode_number,path FROM catalog.tmdb_artwork_paths
+		WHERE entity_kind='episode' AND tmdb_id=$1 AND season_number=$2 AND episode_number=ANY($3::integer[]) AND role='still' AND preferred
+		ORDER BY episode_number,observed_at DESC,path`, tmdbID, season, epNumbers)
+	if err != nil {
+		if s.log != nil {
+			s.log.Error("catalogue episode stills lookup failed", "id", tmdbID, "season", season, "err", err)
+		}
+		return nil
+	}
+	defer sRows.Close()
+	stills := make(map[int]string)
+	for sRows.Next() {
+		var en int
+		var path string
+		if err := sRows.Scan(&en, &path); err != nil {
+			if s.log != nil {
+				s.log.Error("catalogue episode stills scan failed", "id", tmdbID, "season", season, "err", err)
+			}
+			return stills
+		}
+		if path != "" {
+			stills[en] = path
+		}
+	}
+	if err := sRows.Err(); err != nil {
+		if s.log != nil {
+			s.log.Error("catalogue episode stills rows failed", "id", tmdbID, "season", season, "err", err)
+		}
+	}
+	return stills
 }
 
 func catalogueEpisodeResponse(season, number int, name *string, runtime *int) map[string]any {
@@ -625,7 +691,10 @@ func valueOrEmpty(value *string) string {
 
 func writeCatalogueFallback(w http.ResponseWriter, body any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Cache-Control", catalogueTitleCacheControl)
+	if w.Header().Get("Vary") == "" {
+		w.Header().Set("Vary", "Accept-Encoding")
+	}
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(body)
 }

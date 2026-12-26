@@ -81,6 +81,27 @@ func NewCatalogueDiscoverHandler(discover http.Handler) http.Handler {
 		results := make([]map[string]any, 0, len(response.Results))
 		for _, hit := range response.Results {
 			row := map[string]any{"id": hit.TMDBID, "poster_path": hit.PosterPath, "genre_ids": catalogueGenreIDs(hit.Genres, kind)}
+			if hit.BackdropPath != "" {
+				row["backdrop_path"] = hit.BackdropPath
+			}
+			if hit.ContentClass != "" {
+				row["content_class"] = hit.ContentClass
+			}
+			if len(hit.Tags) > 0 {
+				row["tags"] = hit.Tags
+			}
+			if hit.CollectionID > 0 {
+				row["collection_id"] = hit.CollectionID
+			}
+			if hit.CollectionName != "" {
+				row["collection_name"] = hit.CollectionName
+			}
+			if hit.Adult {
+				row["adult"] = true
+			}
+			if hit.Softcore {
+				row["softcore"] = true
+			}
 			dateKey := "release_date"
 			if kind == "tv" {
 				dateKey = "first_air_date"
@@ -109,13 +130,34 @@ func NewCatalogueDiscoverHandler(discover http.Handler) http.Handler {
 		}
 		pages := int(math.Ceil(float64(response.Total) / float64(response.PageSize)))
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
+		setDiscoverCacheHeaders(w, r, query)
 		body := map[string]any{"page": response.Page, "results": results, "total_pages": pages, "total_results": response.Total}
 		if role, id, _ := discoverPerson(query, kind); id != 0 {
 			body["person_filter"] = map[string]any{"role": role, "id": id}
 		}
 		_ = json.NewEncoder(w).Encode(body)
 	})
+}
+
+const discoverEdgeCacheControl = "public, max-age=300, s-maxage=1800, stale-while-revalidate=3600"
+
+func setDiscoverCacheHeaders(w http.ResponseWriter, r *http.Request, query url.Values) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Cache-Control", "no-store")
+		return
+	}
+	if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+		w.Header().Set("Cache-Control", "no-store")
+		return
+	}
+	if query.Get("include_adult") == "true" || query.Get("include_softcore") == "true" {
+		w.Header().Set("Cache-Control", "no-store")
+		return
+	}
+	w.Header().Set("Cache-Control", discoverEdgeCacheControl)
+	if w.Header().Get("Vary") == "" {
+		w.Header().Set("Vary", "Accept-Encoding")
+	}
 }
 
 func translateCatalogueDiscoverQuery(kind string, input url.Values) (url.Values, error) {
@@ -130,10 +172,12 @@ func translateCatalogueDiscoverQuery(kind string, input url.Values) (url.Values,
 			if input.Get(key) != "en-US" {
 				return nil, fmt.Errorf("unsupported language")
 			}
-		case "include_adult":
-			if input.Get(key) != "false" {
-				return nil, fmt.Errorf("adult filter")
+		case "include_adult", "include_softcore", "released":
+			v := strings.ToLower(strings.TrimSpace(input.Get(key)))
+			if v != "true" && v != "false" {
+				return nil, fmt.Errorf("invalid %s", key)
 			}
+		case "content_class", "tag":
 		case "page", "with_genres", "sort_by", "with_origin_country", "with_production_country", "primary_release_date.gte", "primary_release_date.lte", "first_air_date.gte", "first_air_date.lte", "release_date.lte", "keyword_name":
 		case "with_cast", "with_crew":
 		case "with_release_type", "vote_count.gte":
@@ -219,6 +263,21 @@ func translateCatalogueDiscoverQuery(kind string, input url.Values) (url.Values,
 			return nil, fmt.Errorf("unsupported sort %s", sort)
 		}
 		query.Set("sort", mapped)
+	}
+	if v := strings.ToLower(strings.TrimSpace(input.Get("include_adult"))); v != "" {
+		query.Set("include_adult", v)
+	}
+	if v := strings.ToLower(strings.TrimSpace(input.Get("include_softcore"))); v != "" {
+		query.Set("include_softcore", v)
+	}
+	if v := strings.TrimSpace(input.Get("content_class")); v != "" {
+		query.Set("content_class", v)
+	}
+	if v := strings.ToLower(strings.TrimSpace(input.Get("released"))); v != "" {
+		query.Set("released", v)
+	}
+	if v := strings.TrimSpace(input.Get("tag")); v != "" {
+		query.Set("tag", v)
 	}
 	return query, nil
 }

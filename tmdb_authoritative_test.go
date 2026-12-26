@@ -38,7 +38,7 @@ func TestTMDBAuthoritativeMergeAndArtworkScope(t *testing.T) {
 	if err = tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !result.Changed || result.ArtworkRows != 1 {
+	if !result.Changed || result.ArtworkRows != 2 {
 		t.Fatalf("unexpected first result: %+v", result)
 	}
 	var title, original string
@@ -60,9 +60,9 @@ func TestTMDBAuthoritativeMergeAndArtworkScope(t *testing.T) {
 	if err := json.Unmarshal(full, &doc); err != nil || doc["images"] == nil {
 		t.Fatalf("full response was not retained: %v", err)
 	}
-	var artwork int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_artwork_paths WHERE entity_kind='movie' AND tmdb_id=42`).Scan(&artwork); err != nil || artwork != 1 {
-		t.Fatalf("artwork count=%d err=%v", artwork, err)
+	var artwork, preferredArtwork int
+	if err := pool.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE preferred) FROM catalog.tmdb_artwork_paths WHERE entity_kind='movie' AND tmdb_id=42`).Scan(&artwork, &preferredArtwork); err != nil || artwork != 2 || preferredArtwork != 1 {
+		t.Fatalf("artwork count=%d preferred=%d err=%v", artwork, preferredArtwork, err)
 	}
 	// Exact replay is idempotent and an older source timestamp cannot roll back fields or artwork.
 	tx, err = pool.Begin(ctx)
@@ -108,8 +108,8 @@ func TestTMDBAuthoritativeMergeAndArtworkScope(t *testing.T) {
 	if !updated.Changed {
 		t.Fatalf("newer title was not applied: %+v", updated)
 	}
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_artwork_paths WHERE entity_kind='movie' AND tmdb_id=42`).Scan(&artwork); err != nil || artwork != 1 {
-		t.Fatalf("empty image scope removed saved artwork: %d %v", artwork, err)
+	if err := pool.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE preferred) FROM catalog.tmdb_artwork_paths WHERE entity_kind='movie' AND tmdb_id=42`).Scan(&artwork, &preferredArtwork); err != nil || artwork != 2 || preferredArtwork != 1 {
+		t.Fatalf("empty image scope removed saved artwork: total=%d preferred=%d %v", artwork, preferredArtwork, err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT title,overview,tagline,tmdb_rating,tmdb_votes,genres FROM catalog.titles WHERE kind='movie' AND tmdb_id=42`).Scan(&title, &overview, &tagline, &rating, &votes, &genres); err != nil {
 		t.Fatal(err)
@@ -1388,16 +1388,16 @@ INSERT INTO tmdb_catalogue_queue(media_type,tmdb_id,priority,due_at) VALUES('mov
 		t.Fatalf("expected 2 imdb_id field_state rows, got %d err=%v", identityFields, err)
 	}
 
-	// 3. Verify artwork_paths deduplicates shared person & company across titles and skips gallery duplicates.
-	var bradRows, companyRows, movie550PosterRows int
+	// 3. Verify artwork_paths deduplicates shared person & company across titles and keeps preferred + ranked alternates.
+	var bradRows, companyRows, movie550PreferredPosters, movie550TotalPosters int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_artwork_paths WHERE entity_kind='person' AND tmdb_id=287`).Scan(&bradRows); err != nil || bradRows != 1 {
 		t.Fatalf("expected 1 deduplicated person artwork row, got %d err=%v", bradRows, err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_artwork_paths WHERE entity_kind='company' AND tmdb_id=508`).Scan(&companyRows); err != nil || companyRows != 1 {
 		t.Fatalf("expected 1 deduplicated company artwork row, got %d err=%v", companyRows, err)
 	}
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_artwork_paths WHERE entity_kind='movie' AND tmdb_id=550 AND role='poster'`).Scan(&movie550PosterRows); err != nil || movie550PosterRows != 1 {
-		t.Fatalf("expected 1 preferred poster row for movie 550, got %d err=%v", movie550PosterRows, err)
+	if err := pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE preferred), count(*) FROM catalog.tmdb_artwork_paths WHERE entity_kind='movie' AND tmdb_id=550 AND role='poster'`).Scan(&movie550PreferredPosters, &movie550TotalPosters); err != nil || movie550PreferredPosters != 1 || movie550TotalPosters != 2 {
+		t.Fatalf("expected 1 preferred and 2 total poster rows for movie 550, got preferred=%d total=%d err=%v", movie550PreferredPosters, movie550TotalPosters, err)
 	}
 
 	// 4. Verify stale response queue row is deleted (NOT marked 'review').
@@ -1423,5 +1423,196 @@ VALUES('movie',550,-1,-1,'movie','en-US','append_to_response=external_ids%2Ccred
 	var respCount int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM responses`).Scan(&respCount); err != nil || respCount != 0 {
 		t.Fatalf("expected 0 rows in responses after /3/movie/550 hit, got %d err=%v", respCount, err)
+	}
+}
+
+func TestReconcileTMDBArtworkPreservesLocalizedAlternates(t *testing.T) {
+	pool := startTempPG(t)
+	ctx := context.Background()
+	if err := migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog;
+DROP TABLE IF EXISTS catalog.titles;
+CREATE TABLE catalog.titles(kind text,tmdb_id int,title text,original_title text,overview text,tagline text,genres text[],tmdb_rating real,tmdb_votes int,popularity real,tmdb_api_fetched_at timestamptz,PRIMARY KEY(kind,tmdb_id));
+INSERT INTO catalog.titles(kind,tmdb_id,title) VALUES('movie',603,'The Matrix');`); err != nil {
+		t.Fatal(err)
+	}
+	scope := tmdbAuthorityScope{EntityKind: "movie", TMDBID: 603, SeasonNumber: -1, EpisodeNumber: -1, Endpoint: "movie", Locale: "en-US", ScopeKey: "append=images"}
+	t1 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	withImages := []byte(`{
+		"id":603,"title":"The Matrix","poster_path":"/p_primary_v1.jpg","backdrop_path":"/b_primary_v1.jpg",
+		"images":{
+			"posters":[
+				{"file_path":"/p_primary_v1.jpg","iso_639_1":"en","vote_count":50,"vote_average":8.5},
+				{"file_path":"/p_fa.jpg","iso_639_1":"fa","vote_count":12,"vote_average":8.1},
+				{"file_path":"/p_en.jpg","iso_639_1":"en","vote_count":30,"vote_average":8.4},
+				{"file_path":"/p_textless.jpg","iso_639_1":null,"vote_count":20,"vote_average":8.2},
+				{"file_path":"/p_fr_ignored.jpg","iso_639_1":"fr","vote_count":99,"vote_average":9.0}
+			]
+		}
+	}`)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeTMDBAuthoritativeResponse(ctx, tx, scope, t1, withImages); err != nil {
+		tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second refresh carries only a new top-level poster_path without images array:
+	// primary rank=0 must update while pre-existing fa, en, and textless rank=1..4 alternates survive intact.
+	topLevelOnly := []byte(`{"id":603,"title":"The Matrix","poster_path":"/p_primary_v2.jpg"}`)
+	tx, err = pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeTMDBAuthoritativeResponse(ctx, tx, scope, t1.Add(time.Hour), topLevelOnly); err != nil {
+		tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := pool.Query(ctx, `SELECT path, language, source_scope, preferred, rank
+FROM catalog.tmdb_artwork_paths
+WHERE entity_kind='movie' AND tmdb_id=603 AND role='poster'
+ORDER BY preferred DESC, rank ASC, path ASC`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	type artRow struct {
+		path, lang, scope string
+		preferred         bool
+		rank              int
+	}
+	var got []artRow
+	for rows.Next() {
+		var r artRow
+		if err := rows.Scan(&r.path, &r.lang, &r.scope, &r.preferred, &r.rank); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, r)
+	}
+	if len(got) != 4 {
+		t.Fatalf("expected 1 primary + 3 localized alternates (fa/en/textless), got %+v", got)
+	}
+	if got[0].path != "/p_primary_v2.jpg" || !got[0].preferred || got[0].rank != 0 || got[0].lang != "" || got[0].scope != "" {
+		t.Fatalf("primary row = %+v, want /p_primary_v2.jpg preferred rank=0", got[0])
+	}
+	langs := map[string]string{}
+	for _, alt := range got[1:] {
+		if alt.preferred || alt.scope != "images" || alt.rank < 1 || alt.rank > 4 {
+			t.Fatalf("unexpected alternate row: %+v", alt)
+		}
+		langs[alt.lang] = alt.path
+	}
+	if langs["fa"] != "/p_fa.jpg" || langs["en"] != "/p_en.jpg" || langs[""] != "/p_textless.jpg" {
+		t.Fatalf("localized alternates not preserved: %+v", langs)
+	}
+}
+
+func TestMigration018NormalizingTriggerAndDriftHealth(t *testing.T) {
+	pool := startTempPG(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog;
+CREATE TABLE catalog.titles (
+  kind text NOT NULL, tmdb_id integer NOT NULL, imdb_id text, tvdb_id integer,
+  title text, original_title text, original_language text, overview text, tagline text,
+  status text, type text, release_date date, last_air_date date, year smallint,
+  runtime integer, number_of_seasons integer, number_of_episodes integer,
+  in_production boolean, adult boolean, genres text[], keywords text[],
+  production_companies text[], production_countries text[], origin_countries text[],
+  spoken_languages text[], networks text[], created_by text[], directors text[],
+  writers text[], cast_names text[], homepage text, budget bigint, revenue bigint,
+  popularity real, tmdb_rating real, tmdb_votes integer, tmdb_api_fetched_at timestamptz,
+  PRIMARY KEY (kind, tmdb_id)
+);
+CREATE TABLE public.media_search_catalog (
+  media_uid text PRIMARY KEY, media_type text NOT NULL, tmdb_id integer NOT NULL,
+  imdb_id text, title text NOT NULL, original_title text, original_language text,
+  release_year smallint, poster_path text, genres text[] NOT NULL DEFAULT '{}',
+  tmdb_votes integer NOT NULL DEFAULT 0, in_hot_index boolean NOT NULL DEFAULT false,
+  meili_synced_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE public.search_query_log (
+  search_id text PRIMARY KEY, query_norm text NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO public.search_query_log(search_id, query_norm) VALUES ('blank1', ''), ('blank2', '   '), ('ok1', 'matrix');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+
+	// Synthetic raw TMDB insert with runtime=0, tmdb_votes=0, tmdb_rating=0, Biography genre, HTML entity, and N/A plot.
+	if _, err := pool.Exec(ctx, `INSERT INTO catalog.titles
+		(kind, tmdb_id, imdb_id, title, original_language, overview, tagline, homepage, release_date, year, runtime, budget, revenue, adult, genres, keywords, tmdb_rating, tmdb_votes, projected_sha256)
+		VALUES ('movie', 777, 'tt0000777', '  Fast &amp;   Furious  ', 'en', 'N/A', '   ', '', '2001-06-22', 1999, 0, 0, -5, NULL, ARRAY['Biography','Action','Short'], ARRAY['racing'], 0, 0, 'sha777')`); err != nil {
+		t.Fatalf("normalizing trigger must accept raw TMDB payload without rejecting: %v", err)
+	}
+
+	var title string
+	var overview, tagline, homepage *string
+	var year int
+	var runtime *int
+	var budget, revenue *int64
+	var rating *float64
+	var adult bool
+	var genres, tags []string
+	if err := pool.QueryRow(ctx, `SELECT title, overview, tagline, homepage, year, runtime, budget, revenue, tmdb_rating, adult, genres, tags
+		FROM catalog.titles WHERE kind='movie' AND tmdb_id=777`).Scan(
+		&title, &overview, &tagline, &homepage, &year, &runtime, &budget, &revenue, &rating, &adult, &genres, &tags); err != nil {
+		t.Fatal(err)
+	}
+	if title != "Fast & Furious" || overview != nil || tagline != nil || homepage != nil || year != 2001 || runtime != nil || budget != nil || revenue != nil || rating != nil || adult {
+		t.Fatalf("trigger normalization mismatch: title=%q ov=%v tag=%v hp=%v yr=%d rt=%v b=%v rev=%v rat=%v adult=%v", title, overview, tagline, homepage, year, runtime, budget, revenue, rating, adult)
+	}
+	// Lossless tags must preserve Biography, Action, Short, and racing; canonical genres must be History + Action.
+	tagSet := map[string]bool{}
+	for _, tg := range tags {
+		tagSet[tg] = true
+	}
+	for _, want := range []string{"Biography", "Action", "Short", "racing"} {
+		if !tagSet[want] {
+			t.Fatalf("lost tag %q in tags=%v", want, tags)
+		}
+	}
+	if strings.Join(genres, ",") != "History,Action" {
+		t.Fatalf("canonical genres = %v, want [History Action]", genres)
+	}
+
+	// Verify 019 pruned blank telemetry rows and enforces chk_search_query_log_nonempty.
+	var logCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM public.search_query_log`).Scan(&logCount); err != nil || logCount != 1 {
+		t.Fatalf("expected 1 non-empty search_query_log row, got %d err=%v", logCount, err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO public.search_query_log(search_id, query_norm) VALUES ('blank3', '   ')`); err == nil {
+		t.Fatal("expected CHECK constraint to reject blank query_norm")
+	}
+
+	// Populate matching search projection + preferred artwork and verify catalog_drift_health reports 0 drift.
+	if _, err := pool.Exec(ctx, `INSERT INTO catalog.tmdb_artwork_paths(entity_kind,tmdb_id,season_number,episode_number,role,path,language,source_scope,preferred,rank,observed_at)
+		VALUES ('movie',777,-1,-1,'poster','/p777.jpg','','',true,0,now()),
+		       ('movie',777,-1,-1,'backdrop','/b777.jpg','','',true,0,now());
+	INSERT INTO public.media_search_catalog(media_uid,media_type,tmdb_id,imdb_id,title,original_language,poster_path,backdrop_path,genres,tags,content_class,tmdb_votes,projected_sha256,in_hot_index,meili_synced_at,updated_at)
+		VALUES ('movie_777','movie',777,'tt0000777','Fast & Furious','en','/p777.jpg','/b777.jpg',ARRAY['History','Action'],ARRAY['Biography','Action','Short','racing'],'feature_film',0,'sha777',true,now(),now());
+	UPDATE public.media_search_catalog SET meili_synced_at = updated_at WHERE media_uid = 'movie_777';`); err != nil {
+		t.Fatal(err)
+	}
+	var titleDrift, posterDrift, backdropDrift, genresDrift, tagsDrift, unprojected, hotUnsynced, invalidIdx int64
+	if err := pool.QueryRow(ctx, `SELECT title_drift, poster_path_drift, backdrop_path_drift, genres_drift, tags_drift, unprojected_count, hot_unsynced_meili, invalid_indexes FROM public.catalog_drift_health`).Scan(
+		&titleDrift, &posterDrift, &backdropDrift, &genresDrift, &tagsDrift, &unprojected, &hotUnsynced, &invalidIdx); err != nil {
+		t.Fatal(err)
+	}
+	if titleDrift != 0 || posterDrift != 0 || backdropDrift != 0 || genresDrift != 0 || tagsDrift != 0 || unprojected != 0 || hotUnsynced != 0 || invalidIdx != 0 {
+		t.Fatalf("expected 0 drift in catalog_drift_health, got title=%d poster=%d backdrop=%d genres=%d tags=%d unproj=%d unsynced=%d invalid=%d",
+			titleDrift, posterDrift, backdropDrift, genresDrift, tagsDrift, unprojected, hotUnsynced, invalidIdx)
 	}
 }

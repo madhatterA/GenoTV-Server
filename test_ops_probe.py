@@ -93,6 +93,75 @@ class OpsProbeTests(unittest.TestCase):
         self.assertIn("PASS GET /ok: expected 200, got 200", output.getvalue())
         self.assertIn("FAIL GET /bad: expected 200, got 503", output.getvalue())
 
+    def test_drift_health_and_14day_hot_hit_rate_thresholds_and_alert_dry_run(self):
+        class FakeCursor:
+            def __init__(self, row, cols):
+                self._row = row
+                self.description = [(c,) for c in cols]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def execute(self, _sql, _params=None):
+                pass
+
+            def fetchone(self):
+                return self._row
+
+        class FakeConn:
+            def __init__(self, responses):
+                self._responses = list(responses)
+
+            def cursor(self):
+                row, cols = self._responses.pop(0)
+                return FakeCursor(row, cols)
+
+        clean_cols = (*ops_probe.DRIFT_ZERO_COLUMNS, "hot_unsynced_meili")
+        clean_conn = FakeConn([
+            (tuple([0] * len(ops_probe.DRIFT_ZERO_COLUMNS) + [12]), clean_cols),
+            ((1000, 972), ("total_queries", "hot_queries")),
+        ])
+        drift_ok = ops_probe.check_catalog_drift_health(clean_conn, max_hot_unsynced=5000)
+        rate_ok = ops_probe.check_hot_hit_rate(clean_conn, days=14, min_rate=0.95)
+        self.assertTrue(drift_ok.ok)
+        self.assertTrue(rate_ok.ok)
+        self.assertEqual(rate_ok.hit_rate, 0.972)
+        self.assertIsNone(ops_probe.build_alert_payload(drift=drift_ok, hot_rate=rate_ok))
+
+        bad_conn = FakeConn([
+            (tuple([0] * (len(ops_probe.DRIFT_ZERO_COLUMNS) - 1) + [1, 6200]), clean_cols),
+            ((1000, 910), ("total_queries", "hot_queries")),
+        ])
+        drift_bad = ops_probe.check_catalog_drift_health(bad_conn, max_hot_unsynced=5000)
+        rate_bad = ops_probe.check_hot_hit_rate(bad_conn, days=14, min_rate=0.95)
+        self.assertFalse(drift_bad.ok)
+        self.assertFalse(rate_bad.ok)
+        alert = ops_probe.build_alert_payload(drift=drift_bad, hot_rate=rate_bad)
+        self.assertIsNotNone(alert)
+        self.assertEqual(alert["failure_count"], 3)
+        ok, detail = ops_probe.dispatch_alert("https://alerts.genotv.net/hook", alert, dry_run=True)
+        self.assertTrue(ok)
+        self.assertIn("hot_unsynced_meili=6200", detail)
+        self.assertIn("hot_hit_rate=0.91", detail)
+
+    def test_external_health_probe_and_dry_run_alert_on_failure(self):
+        with fake_server({"/healthz": 200, "/metrics": 404, "/ext-ok": 200, "/ext-down": 503}) as base:
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = ops_probe.main([
+                    "--base-url", base,
+                    "--external-url", f"{base}/ext-ok",
+                    "--external-url", f"{base}/ext-down",
+                    "--alert-dry-run",
+                ])
+        self.assertEqual(code, 1)
+        self.assertIn(f"PASS GET {base}/ext-ok: expected 200, got 200", output.getvalue())
+        self.assertIn(f"FAIL GET {base}/ext-down: expected 200, got 503", output.getvalue())
+        self.assertIn("ALERT SENT: dry-run alert", output.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -135,7 +135,50 @@ func TestImageProxyDropsPrivateHeaders(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	newImageProxy(target, http.DefaultTransport).ServeHTTP(w, req)
-	if w.Code != 200 || w.Header().Get("Set-Cookie") != "" || w.Header().Get("Cache-Control") != "no-store" {
+	ccVals := w.Header().Values("Cache-Control")
+	if w.Code != 200 || w.Header().Get("Set-Cookie") != "" || len(ccVals) != 1 || ccVals[0] != imageOKCacheControl {
 		t.Fatalf("unexpected response: %d %v", w.Code, w.Header())
+	}
+}
+
+func TestImageHandlerSingleCacheControlHeader(t *testing.T) {
+	orig := imageProxy
+	defer func() { imageProxy = orig }()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/t/p/w185/ok.jpg":
+			w.Header().Set("Cache-Control", "public, max-age=120")
+			w.WriteHeader(http.StatusOK)
+		case "/t/p/w185/missing.jpg":
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	}))
+	defer upstream.Close()
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imageProxy = newImageProxy(target, http.DefaultTransport)
+
+	for _, tc := range []struct {
+		path       string
+		wantStatus int
+		wantCC     string
+	}{
+		{"/t/p/w185/ok.jpg", http.StatusOK, imageOKCacheControl},
+		{"/t/p/w185/missing.jpg", http.StatusNotFound, image404CacheControl},
+		{"/t/p/w185/err.jpg", http.StatusBadGateway, "no-store"},
+		{"/t/p/w185/bad.txt", http.StatusNotFound, "no-store"},
+	} {
+		w := httptest.NewRecorder()
+		imageHandler(w, httptest.NewRequest("GET", tc.path, nil))
+		vals := w.Header().Values("Cache-Control")
+		if w.Code != tc.wantStatus || len(vals) != 1 || vals[0] != tc.wantCC {
+			t.Fatalf("%s: status=%d (want %d) Cache-Control=%v (want [%q])", tc.path, w.Code, tc.wantStatus, vals, tc.wantCC)
+		}
 	}
 }
