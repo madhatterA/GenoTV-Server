@@ -25,7 +25,11 @@ BEGIN
 
   IF to_regclass('catalog.titles') IS NOT NULL THEN
     CREATE INDEX IF NOT EXISTS idx_titles_tv_popularity
-      ON catalog.titles (popularity DESC NULLS LAST, tmdb_votes DESC NULLS LAST, tmdb_id)
+      ON catalog.titles (
+        (COALESCE(popularity, -1)::double precision) DESC,
+        (COALESCE(tmdb_votes, -1)) DESC,
+        tmdb_id
+      )
       WHERE kind = 'tv';
   END IF;
 END $$;

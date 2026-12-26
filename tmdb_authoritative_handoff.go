@@ -1065,7 +1065,9 @@ func (s *server) enqueueMissingTVSeasons(ctx context.Context, insertCap int) (in
 		return 0, nil
 	}
 
-	s.seasonBackfillMu.Lock()
+	if !s.seasonBackfillMu.TryLock() {
+		return 0, nil
+	}
 	defer s.seasonBackfillMu.Unlock()
 
 	type showRow struct {
@@ -1087,45 +1089,57 @@ func (s *server) enqueueMissingTVSeasons(ctx context.Context, insertCap int) (in
 				COALESCE(t.popularity, 0)::double precision AS pop,
 				COALESCE(t.popularity, -1)::double precision AS cursor_pop,
 				COALESCE(t.tmdb_votes, -1) AS cursor_votes,
-				r.response->'seasons' AS seasons
-			FROM catalog.titles t
-			JOIN catalog.tmdb_authoritative_records r
+				CASE WHEN jsonb_typeof(r.response->'seasons') = 'array' THEN r.response->'seasons' ELSE '[]'::jsonb END AS seasons
+			FROM (
+				SELECT tmdb_id, popularity, tmdb_votes
+				FROM catalog.titles
+				WHERE kind = 'tv'
+				ORDER BY (COALESCE(popularity, -1)::double precision) DESC,
+				         (COALESCE(tmdb_votes, -1)) DESC,
+				         tmdb_id
+				LIMIT $1
+			) t
+			LEFT JOIN catalog.tmdb_authoritative_records r
 			  ON r.entity_kind = 'tv'
 			 AND r.tmdb_id = t.tmdb_id
 			 AND r.season_number = -1
 			 AND r.episode_number = -1
 			 AND r.endpoint = 'tv'
 			 AND r.locale = 'en-US'
-			WHERE t.kind = 'tv'
-			  AND jsonb_typeof(r.response->'seasons') = 'array'
-			  AND jsonb_array_length(r.response->'seasons') > 0
-			ORDER BY COALESCE(t.popularity, -1)::double precision DESC, COALESCE(t.tmdb_votes, -1) DESC, t.tmdb_id
-			LIMIT $1`, missingSeasonScanPageSize)
+			ORDER BY (COALESCE(t.popularity, -1)::double precision) DESC,
+			         (COALESCE(t.tmdb_votes, -1)) DESC,
+			         t.tmdb_id`, missingSeasonScanPageSize)
 		} else {
 			cur := s.seasonBackfillCursor
 			rows, err = s.pool.Query(ctx, `SELECT t.tmdb_id,
 				COALESCE(t.popularity, 0)::double precision AS pop,
 				COALESCE(t.popularity, -1)::double precision AS cursor_pop,
 				COALESCE(t.tmdb_votes, -1) AS cursor_votes,
-				r.response->'seasons' AS seasons
-			FROM catalog.titles t
-			JOIN catalog.tmdb_authoritative_records r
+				CASE WHEN jsonb_typeof(r.response->'seasons') = 'array' THEN r.response->'seasons' ELSE '[]'::jsonb END AS seasons
+			FROM (
+				SELECT tmdb_id, popularity, tmdb_votes
+				FROM catalog.titles
+				WHERE kind = 'tv'
+				  AND (
+				    (COALESCE(popularity, -1)::double precision) < $1
+				    OR ((COALESCE(popularity, -1)::double precision) = $1 AND (COALESCE(tmdb_votes, -1)) < $2)
+				    OR ((COALESCE(popularity, -1)::double precision) = $1 AND (COALESCE(tmdb_votes, -1)) = $2 AND tmdb_id > $3)
+				  )
+				ORDER BY (COALESCE(popularity, -1)::double precision) DESC,
+				         (COALESCE(tmdb_votes, -1)) DESC,
+				         tmdb_id
+				LIMIT $4
+			) t
+			LEFT JOIN catalog.tmdb_authoritative_records r
 			  ON r.entity_kind = 'tv'
 			 AND r.tmdb_id = t.tmdb_id
 			 AND r.season_number = -1
 			 AND r.episode_number = -1
 			 AND r.endpoint = 'tv'
 			 AND r.locale = 'en-US'
-			WHERE t.kind = 'tv'
-			  AND (
-			    COALESCE(t.popularity, -1)::double precision < $1
-			    OR (COALESCE(t.popularity, -1)::double precision = $1 AND COALESCE(t.tmdb_votes, -1) < $2)
-			    OR (COALESCE(t.popularity, -1)::double precision = $1 AND COALESCE(t.tmdb_votes, -1) = $2 AND t.tmdb_id > $3)
-			  )
-			  AND jsonb_typeof(r.response->'seasons') = 'array'
-			  AND jsonb_array_length(r.response->'seasons') > 0
-			ORDER BY COALESCE(t.popularity, -1)::double precision DESC, COALESCE(t.tmdb_votes, -1) DESC, t.tmdb_id
-			LIMIT $4`, cur.popularity, cur.votes, cur.tmdbID, missingSeasonScanPageSize)
+			ORDER BY (COALESCE(t.popularity, -1)::double precision) DESC,
+			         (COALESCE(t.tmdb_votes, -1)) DESC,
+			         t.tmdb_id`, cur.popularity, cur.votes, cur.tmdbID, missingSeasonScanPageSize)
 		}
 		if err != nil {
 			return totalInserted, err
