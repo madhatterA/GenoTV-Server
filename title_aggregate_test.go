@@ -178,3 +178,87 @@ func TestTitleAggregateLiveTMDBFallbackWhenMissingFromDB(t *testing.T) {
 		t.Fatalf("unexpected live fallback response: %+v", got)
 	}
 }
+
+func TestTitleAggregateEnrichesCastProfilesAndDeduplicatesCredits(t *testing.T) {
+	pool := startTempPG(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog;
+CREATE TABLE catalog.titles (
+  kind text NOT NULL, tmdb_id integer NOT NULL, imdb_id text, tvdb_id integer,
+  title text, original_title text, original_language text, overview text, tagline text,
+  status text, type text, release_date date, last_air_date date, year smallint,
+  runtime integer, number_of_seasons integer, number_of_episodes integer,
+  in_production boolean, adult boolean DEFAULT false, softcore boolean DEFAULT false,
+  content_class text DEFAULT 'feature_film', genres text[], tags text[] DEFAULT '{}',
+  keywords text[], production_companies text[], production_countries text[],
+  origin_countries text[], spoken_languages text[], networks text[], created_by text[],
+  directors text[], writers text[], cast_names text[], homepage text,
+  budget bigint, revenue bigint, popularity real, tmdb_rating real, tmdb_votes integer,
+  projected_sha256 text, tmdb_api_fetched_at timestamptz,
+  PRIMARY KEY (kind, tmdb_id)
+);
+CREATE TABLE catalog.people (person_id text PRIMARY KEY, name text);
+CREATE TABLE catalog.credits (imdb_id text, ordering integer, person_id text, category text, job text, characters text[]);
+CREATE TABLE public.people_search_catalog (id text PRIMARY KEY, name text, tmdb_person_id bigint, profile_path text);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+INSERT INTO catalog.titles (kind, tmdb_id, imdb_id, title, original_language, overview, release_date, year)
+VALUES ('movie', 550, 'tt0137523', 'Fight Club', 'en', 'First rule.', '1999-10-15', 1999);
+INSERT INTO catalog.people VALUES
+  ('nm0000093', 'Brad Pitt'),
+  ('nm0287825', 'Gloria Foster'),
+  ('nm0037118', 'Richmond Arquette');
+-- Brad Pitt is in people_search_catalog with profile_path; Gloria is absent from
+-- people_search_catalog but present in tmdb_authoritative_records; Richmond has
+-- tmdb_person_id in people_search_catalog without profile_path, hydrated from
+-- catalog.tmdb_artwork_paths.
+-- Also insert duplicate credit rows for Brad Pitt (two characters) to verify dedupe.
+INSERT INTO public.people_search_catalog VALUES
+  ('nm0000093', 'Brad Pitt', 287, '/brad.jpg'),
+  ('nm0037118', 'Richmond Arquette', 7472, NULL);
+INSERT INTO catalog.credits VALUES
+  ('tt0137523', 1, 'nm0000093', 'actor', NULL, ARRAY['Tyler Durden']),
+  ('tt0137523', 2, 'nm0000093', 'actor', NULL, ARRAY['Narrator Alter Ego']),
+  ('tt0137523', 3, 'nm0287825', 'actor', NULL, ARRAY['Oracle']),
+  ('tt0137523', 4, 'nm0037118', 'actor', NULL, ARRAY['Intern']);
+INSERT INTO catalog.tmdb_authoritative_records (entity_kind, tmdb_id, season_number, episode_number, endpoint, locale, scope_key, fetched_at, response_sha256, response)
+VALUES ('movie', 550, -1, -1, 'movie', 'en-US', '', now(), repeat('b', 64),
+  '{"id":550,"credits":{"cast":[{"id":287,"name":"Brad Pitt","profile_path":"/brad.jpg"},{"id":9991,"name":"Gloria Foster","profile_path":"/gloria.jpg"},{"id":7472,"name":"Richmond Arquette","profile_path":null}],"crew":[]}}'::jsonb);
+INSERT INTO catalog.tmdb_artwork_paths (entity_kind, tmdb_id, season_number, episode_number, role, path, language, source_scope, preferred, rank, observed_at)
+VALUES ('person', 7472, -1, -1, 'profile', '/richmond_art.jpg', '', '', true, 0, now());`); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &server{pool: pool, store: newFakeStore(), log: discardLogger(), hits: newHitMap()}
+	mux := newMux(s)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/title/movie/550?lang=en", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var got TitleAggregateResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Credits.Cast) != 3 {
+		t.Fatalf("expected 3 deduplicated cast members, got %d: %+v", len(got.Credits.Cast), got.Credits.Cast)
+	}
+	byName := make(map[string]TitleAggregateCredit)
+	for _, c := range got.Credits.Cast {
+		byName[c.Name] = c
+	}
+	if brad := byName["Brad Pitt"]; brad.ProfilePath != "/brad.jpg" || brad.TMDBPersonID != 287 || brad.Character != "Narrator Alter Ego, Tyler Durden" {
+		t.Fatalf("unexpected Brad Pitt entry: %+v", brad)
+	}
+	if gloria := byName["Gloria Foster"]; gloria.ProfilePath != "/gloria.jpg" || gloria.TMDBPersonID != 9991 {
+		t.Fatalf("expected Gloria Foster hydrated from authoritative credits: %+v", gloria)
+	}
+	if rich := byName["Richmond Arquette"]; rich.ProfilePath != "/richmond_art.jpg" || rich.TMDBPersonID != 7472 {
+		t.Fatalf("expected Richmond Arquette hydrated from tmdb_artwork_paths: %+v", rich)
+	}
+}

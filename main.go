@@ -34,8 +34,10 @@ type server struct {
 	ratingsURL      string
 	limits          *clientLimits
 	searchLifecycle *searchLifecycle
-	titleTablesMu   sync.Mutex
-	titleTables     titleAggregateTables
+	titleTablesMu        sync.Mutex
+	titleTables          titleAggregateTables
+	seasonBackfillMu     sync.Mutex
+	seasonBackfillCursor *missingSeasonCursor
 }
 
 func newMux(s *server) *http.ServeMux {
@@ -96,6 +98,7 @@ func newMux(s *server) *http.ServeMux {
 	mux.Handle("GET /api/collection/{id}", entities)
 	mux.HandleFunc("GET /omdb/", s.omdbHandler)
 	mux.HandleFunc("GET /healthz", s.healthHandler)
+	mux.HandleFunc("GET /version", s.versionHandler)
 	mux.HandleFunc("GET /internal/quota/status", s.quotaStatusHandler)
 	mux.HandleFunc("GET /t/p/{path...}", imageHandler)
 	if s.admin != nil {

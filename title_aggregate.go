@@ -354,10 +354,12 @@ func (s *server) loadTitleAggregateFromDB(
 	creditsJoin := `LEFT JOIN LATERAL (SELECT '[]'::jsonb AS cast_json, '[]'::jsonb AS directors_json) cred ON TRUE`
 	if hasCredits && hasPeople {
 		pscProfileJoin := ``
-		pscSelect := `0::bigint AS tmdb_person_id, ''::text AS profile_path`
+		pscTMDBSelect := `0::bigint AS tmdb_person_id`
+		pscProfileSelect := `''::text AS profile_path`
 		if hasPeopleCat {
 			pscProfileJoin = `LEFT JOIN public.people_search_catalog psc ON psc.id = c.person_id`
-			pscSelect = `COALESCE(NULLIF(to_jsonb(psc)->>'tmdb_person_id', '')::bigint, 0) AS tmdb_person_id, COALESCE(to_jsonb(psc)->>'profile_path', '') AS profile_path`
+			pscTMDBSelect = `COALESCE(MAX(COALESCE(NULLIF(to_jsonb(psc)->>'tmdb_person_id', '')::bigint, 0)), 0) AS tmdb_person_id`
+			pscProfileSelect = `COALESCE(MAX(NULLIF(to_jsonb(psc)->>'profile_path', '')), '') AS profile_path`
 		}
 		creditsJoin = `LEFT JOIN LATERAL (
 			SELECT
@@ -370,14 +372,20 @@ func (s *server) loadTitleAggregateFromDB(
 						'department', 'Acting',
 						'profile_path', row_cast.profile_path,
 						'order', row_cast.ordering
-					) ORDER BY row_cast.ordering)
+					) ORDER BY row_cast.ordering, row_cast.person_id)
 					FROM (
-						SELECT c.person_id, p.name, COALESCE(array_to_string(c.characters, ', '), '') AS character, c.ordering, ` + pscSelect + `
+						SELECT c.person_id, p.name,
+							COALESCE(string_agg(DISTINCT NULLIF(btrim(ch.val), ''), ', '), '') AS character,
+							MIN(c.ordering) AS ordering,
+							` + pscTMDBSelect + `,
+							` + pscProfileSelect + `
 						FROM catalog.credits c
 						JOIN catalog.people p ON p.person_id = c.person_id
+						LEFT JOIN LATERAL unnest(COALESCE(c.characters, ARRAY[]::text[])) AS ch(val) ON TRUE
 						` + pscProfileJoin + `
 						WHERE t.imdb_id IS NOT NULL AND c.imdb_id = t.imdb_id AND c.category IN ('actor', 'actress', 'self')
-						ORDER BY c.ordering LIMIT 15
+						GROUP BY c.person_id, p.name
+						ORDER BY MIN(c.ordering), c.person_id LIMIT 15
 					) row_cast
 				), '[]'::jsonb) AS cast_json,
 				COALESCE((
@@ -389,17 +397,36 @@ func (s *server) loadTitleAggregateFromDB(
 						'department', 'Directing',
 						'profile_path', row_dir.profile_path,
 						'order', row_dir.ordering
-					) ORDER BY row_dir.ordering)
+					) ORDER BY row_dir.ordering, row_dir.person_id)
 					FROM (
-						SELECT c.person_id, p.name, COALESCE(c.job, '') AS job, c.ordering, ` + pscSelect + `
+						SELECT c.person_id, p.name,
+							COALESCE(MAX(NULLIF(btrim(c.job), '')), '') AS job,
+							MIN(c.ordering) AS ordering,
+							` + pscTMDBSelect + `,
+							` + pscProfileSelect + `
 						FROM catalog.credits c
 						JOIN catalog.people p ON p.person_id = c.person_id
 						` + pscProfileJoin + `
 						WHERE t.imdb_id IS NOT NULL AND c.imdb_id = t.imdb_id AND c.category = 'director'
-						ORDER BY c.ordering LIMIT 10
+						GROUP BY c.person_id, p.name
+						ORDER BY MIN(c.ordering), c.person_id LIMIT 10
 					) row_dir
 				), '[]'::jsonb) AS directors_json
 		) cred ON TRUE`
+	}
+
+	authCreditsJoin := `LEFT JOIN LATERAL (SELECT '[]'::jsonb AS cast_json, '[]'::jsonb AS crew_json, '[]'::jsonb AS created_by_json) auth_cred ON TRUE`
+	if hasAuth {
+		authCreditsJoin = `LEFT JOIN LATERAL (
+			SELECT
+				CASE WHEN jsonb_typeof(r.response->'credits'->'cast') = 'array' THEN r.response->'credits'->'cast' ELSE '[]'::jsonb END AS cast_json,
+				CASE WHEN jsonb_typeof(r.response->'credits'->'crew') = 'array' THEN r.response->'credits'->'crew' ELSE '[]'::jsonb END AS crew_json,
+				CASE WHEN jsonb_typeof(r.response->'created_by') = 'array' THEN r.response->'created_by' ELSE '[]'::jsonb END AS created_by_json
+			FROM catalog.tmdb_authoritative_records r
+			WHERE r.entity_kind = t.kind AND r.tmdb_id = t.tmdb_id AND r.season_number = -1 AND r.episode_number = -1
+			  AND r.endpoint = t.kind AND r.locale = 'en-US'
+			ORDER BY r.fetched_at DESC LIMIT 1
+		) auth_cred ON TRUE`
 	}
 
 	whereClause := `t.kind = $1 AND t.tmdb_id = $2`
@@ -450,9 +477,9 @@ func (s *server) loadTitleAggregateFromDB(
 		COALESCE(t.cast_names, '{}'::text[]),
 		COALESCE(to_jsonb(t)->>'projected_sha256', ''),
 		rat.imdb_rating,
-		rat.imdb_votes,
-		rat.rt,
-		rat.metacritic,
+		COALESCE(rat.imdb_votes, 0),
+		COALESCE(rat.rt, ''),
+		COALESCE(rat.metacritic, ''),
 		COALESCE(NULLIF(art.poster_path, ''), msc.poster_path),
 		COALESCE(NULLIF(art.backdrop_path, ''), msc.backdrop_path),
 		art.fa_poster_path,
@@ -465,28 +492,35 @@ func (s *server) loadTitleAggregateFromDB(
 		loc.loc_title,
 		loc.loc_overview,
 		cred.cast_json,
-		cred.directors_json
+		cred.directors_json,
+		COALESCE(auth_cred.cast_json, '[]'::jsonb),
+		COALESCE(auth_cred.crew_json, '[]'::jsonb),
+		COALESCE(auth_cred.created_by_json, '[]'::jsonb)
 	FROM catalog.titles t
 	` + ratingsJoin + `
 	` + mscJoin + `
 	` + artJoin + `
 	` + locJoin + `
 	` + creditsJoin + `
+	` + authCreditsJoin + `
 	WHERE ` + whereClause + `
 	LIMIT 1`
 
 	var (
-		res           TitleAggregateResponse
-		tagsJSON      []byte
-		originJSON    []byte
-		directorsText []string
-		castText      []string
-		projectedSHA  string
-		faPosterPath  string
-		locTitle      string
-		locOverview   string
-		castJSON      []byte
-		directorsJSON []byte
+		res               TitleAggregateResponse
+		tagsJSON          []byte
+		originJSON        []byte
+		directorsText     []string
+		castText          []string
+		projectedSHA      string
+		faPosterPath      string
+		locTitle          string
+		locOverview       string
+		castJSON          []byte
+		directorsJSON     []byte
+		authCastJSON      []byte
+		authCrewJSON      []byte
+		authCreatedByJSON []byte
 	)
 	res.Kind = kind
 	res.MediaType = kind
@@ -546,6 +580,9 @@ func (s *server) loadTitleAggregateFromDB(
 		&locOverview,
 		&castJSON,
 		&directorsJSON,
+		&authCastJSON,
+		&authCrewJSON,
+		&authCreatedByJSON,
 	)
 	if err != nil {
 		return nil, "", err
@@ -581,6 +618,7 @@ func (s *server) loadTitleAggregateFromDB(
 
 	_ = json.Unmarshal(castJSON, &res.Credits.Cast)
 	_ = json.Unmarshal(directorsJSON, &res.Credits.Directors)
+	s.enrichTitleAggregateCredits(ctx, kind, &res, authCastJSON, authCrewJSON, authCreatedByJSON, hasArt)
 	if len(res.Credits.Cast) == 0 && len(castText) > 0 {
 		res.Credits.Cast = make([]TitleAggregateCredit, 0, len(castText))
 		for i, name := range castText {
@@ -605,6 +643,235 @@ func (s *server) loadTitleAggregateFromDB(
 	}
 
 	return &res, projectedSHA, nil
+}
+
+type authRawCredit struct {
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	Character   string `json:"character"`
+	Job         string `json:"job"`
+	Department  string `json:"department"`
+	ProfilePath string `json:"profile_path"`
+	Order       int    `json:"order"`
+}
+
+// enrichTitleAggregateCredits hydrates missing tmdb_person_id and profile_path
+// values from catalog.tmdb_authoritative_records (already fetched in the main
+// query) and falls back to a single batched lookup on catalog.tmdb_artwork_paths
+// for any remaining person IDs lacking a profile portrait. When catalog.credits
+// has no rows, authoritative TMDB credits seed the lists before falling back
+// to plain cast_names/directors text arrays.
+func (s *server) enrichTitleAggregateCredits(
+	ctx context.Context,
+	kind string,
+	res *TitleAggregateResponse,
+	authCastJSON []byte,
+	authCrewJSON []byte,
+	authCreatedByJSON []byte,
+	hasArt bool,
+) {
+	var authCast, authCrew, authCreatedBy []authRawCredit
+	_ = json.Unmarshal(authCastJSON, &authCast)
+	_ = json.Unmarshal(authCrewJSON, &authCrew)
+	_ = json.Unmarshal(authCreatedByJSON, &authCreatedBy)
+
+	indexCredits := func(groups ...[]authRawCredit) (map[int64]authRawCredit, map[string]authRawCredit) {
+		byID := make(map[int64]authRawCredit)
+		byName := make(map[string]authRawCredit)
+		for _, g := range groups {
+			for _, item := range g {
+				item.ProfilePath = strings.TrimSpace(item.ProfilePath)
+				if item.ID > 0 {
+					existing, ok := byID[item.ID]
+					if !ok || (existing.ProfilePath == "" && item.ProfilePath != "") {
+						byID[item.ID] = item
+					}
+				}
+				nameKey := strings.ToLower(strings.TrimSpace(item.Name))
+				if nameKey != "" {
+					existing, ok := byName[nameKey]
+					if !ok || (existing.ProfilePath == "" && item.ProfilePath != "") || (existing.ID == 0 && item.ID > 0) {
+						byName[nameKey] = item
+					}
+				}
+			}
+		}
+		return byID, byName
+	}
+
+	authDirectors := make([]authRawCredit, 0)
+	for _, c := range authCrew {
+		if strings.EqualFold(strings.TrimSpace(c.Job), "director") {
+			authDirectors = append(authDirectors, c)
+		}
+	}
+	if kind == "tv" && len(authDirectors) == 0 && len(authCreatedBy) > 0 {
+		for _, c := range authCreatedBy {
+			if strings.TrimSpace(c.Job) == "" {
+				c.Job = "Creator"
+			}
+			authDirectors = append(authDirectors, c)
+		}
+	}
+
+	castByID, castByName := indexCredits(authCast, authCrew, authCreatedBy)
+	dirByID, dirByName := indexCredits(authDirectors, authCrew, authCreatedBy, authCast)
+
+	hydrate := func(list []TitleAggregateCredit, byID map[int64]authRawCredit, byName map[string]authRawCredit) {
+		for i := range list {
+			c := &list[i]
+			c.ProfilePath = strings.TrimSpace(c.ProfilePath)
+			if c.TMDBPersonID > 0 && c.ProfilePath != "" {
+				continue
+			}
+			var match authRawCredit
+			var ok bool
+			if c.TMDBPersonID > 0 {
+				match, ok = byID[c.TMDBPersonID]
+			}
+			if !ok || (c.ProfilePath == "" && match.ProfilePath == "") {
+				if byN, found := byName[strings.ToLower(strings.TrimSpace(c.Name))]; found {
+					if !ok || (match.ProfilePath == "" && byN.ProfilePath != "") || (match.ID == 0 && byN.ID > 0) {
+						match = byN
+						ok = true
+					}
+				}
+			}
+			if ok {
+				if c.TMDBPersonID == 0 && match.ID > 0 {
+					c.TMDBPersonID = match.ID
+				}
+				if c.ProfilePath == "" && match.ProfilePath != "" {
+					c.ProfilePath = match.ProfilePath
+				}
+			}
+		}
+	}
+
+	// Seed from authoritative TMDB credits when catalog.credits returned nothing.
+	if len(res.Credits.Cast) == 0 && len(authCast) > 0 {
+		seen := make(map[string]struct{})
+		for i, c := range authCast {
+			if len(res.Credits.Cast) >= 15 {
+				break
+			}
+			key := strings.ToLower(strings.TrimSpace(c.Name))
+			if c.ID > 0 {
+				key = fmt.Sprintf("id:%d", c.ID)
+			}
+			if key == "" {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			order := c.Order
+			if order == 0 {
+				order = i + 1
+			}
+			res.Credits.Cast = append(res.Credits.Cast, TitleAggregateCredit{
+				TMDBPersonID: c.ID,
+				Name:         c.Name,
+				Character:    strings.TrimSpace(c.Character),
+				Department:   "Acting",
+				ProfilePath:  strings.TrimSpace(c.ProfilePath),
+				Order:        order,
+			})
+		}
+	}
+	if len(res.Credits.Directors) == 0 && len(authDirectors) > 0 {
+		seen := make(map[string]struct{})
+		for i, c := range authDirectors {
+			if len(res.Credits.Directors) >= 10 {
+				break
+			}
+			key := strings.ToLower(strings.TrimSpace(c.Name))
+			if c.ID > 0 {
+				key = fmt.Sprintf("id:%d", c.ID)
+			}
+			if key == "" {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			job := strings.TrimSpace(c.Job)
+			if job == "" {
+				job = "Director"
+			}
+			res.Credits.Directors = append(res.Credits.Directors, TitleAggregateCredit{
+				TMDBPersonID: c.ID,
+				Name:         c.Name,
+				Job:          job,
+				Department:   "Directing",
+				ProfilePath:  strings.TrimSpace(c.ProfilePath),
+				Order:        i + 1,
+			})
+		}
+	}
+
+	hydrate(res.Credits.Cast, castByID, castByName)
+	hydrate(res.Credits.Directors, dirByID, dirByName)
+
+	// One batched fallback query into catalog.tmdb_artwork_paths for any person
+	// with a known tmdb_person_id that still lacks a profile_path.
+	if !hasArt || s.pool == nil {
+		return
+	}
+	missingSet := make(map[int64]struct{})
+	for _, c := range res.Credits.Cast {
+		if c.TMDBPersonID > 0 && c.ProfilePath == "" {
+			missingSet[c.TMDBPersonID] = struct{}{}
+		}
+	}
+	for _, c := range res.Credits.Directors {
+		if c.TMDBPersonID > 0 && c.ProfilePath == "" {
+			missingSet[c.TMDBPersonID] = struct{}{}
+		}
+	}
+	if len(missingSet) == 0 {
+		return
+	}
+	missingIDs := make([]int64, 0, len(missingSet))
+	for id := range missingSet {
+		missingIDs = append(missingIDs, id)
+	}
+	rows, err := s.pool.Query(ctx, `SELECT DISTINCT ON (tmdb_id) tmdb_id, path
+		FROM catalog.tmdb_artwork_paths
+		WHERE entity_kind = 'person'
+		  AND tmdb_id = ANY($1)
+		  AND season_number = -1
+		  AND episode_number = -1
+		  AND role = 'profile'
+		  AND path <> ''
+		ORDER BY tmdb_id, preferred DESC, observed_at DESC`, missingIDs)
+	if err != nil {
+		if s.log != nil {
+			s.log.Debug("person profile artwork fallback failed", "err", err)
+		}
+		return
+	}
+	defer rows.Close()
+	profiles := make(map[int64]string, len(missingIDs))
+	for rows.Next() {
+		var id int64
+		var path string
+		if scanErr := rows.Scan(&id, &path); scanErr == nil && strings.TrimSpace(path) != "" {
+			profiles[id] = strings.TrimSpace(path)
+		}
+	}
+	for i := range res.Credits.Cast {
+		if res.Credits.Cast[i].ProfilePath == "" && res.Credits.Cast[i].TMDBPersonID > 0 {
+			res.Credits.Cast[i].ProfilePath = profiles[res.Credits.Cast[i].TMDBPersonID]
+		}
+	}
+	for i := range res.Credits.Directors {
+		if res.Credits.Directors[i].ProfilePath == "" && res.Credits.Directors[i].TMDBPersonID > 0 {
+			res.Credits.Directors[i].ProfilePath = profiles[res.Credits.Directors[i].TMDBPersonID]
+		}
+	}
 }
 
 func (s *server) fetchTitleAggregateFromTMDB(

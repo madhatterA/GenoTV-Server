@@ -336,12 +336,17 @@ func TestTMDBTVDetailsQueueMissingSeasonsOnly(t *testing.T) {
 	if err := migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
+	// Pre-populate season 1 with an empty scope_key to verify it is still recognized as stored.
+	if _, err := pool.Exec(ctx, `INSERT INTO catalog.tmdb_authoritative_records(entity_kind,tmdb_id,season_number,episode_number,endpoint,locale,scope_key,fetched_at,response_sha256,response)
+VALUES('season',1396,1,-1,'tv/1396/season/1','en-US','',now(),repeat('a',64),'{"id":1,"season_number":1}'::jsonb)`); err != nil {
+		t.Fatal(err)
+	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	scope := tmdbAuthorityScope{EntityKind: "tv", TMDBID: 1396, SeasonNumber: -1, EpisodeNumber: -1, Endpoint: "tv", Locale: "en-US"}
-	body := []byte(`{"id":1396,"name":"Breaking Bad","seasons":[{"season_number":0},{"season_number":1},{"season_number":1},{"season_number":2}]}`)
+	body := []byte(`{"id":1396,"name":"Breaking Bad","popularity":901.5,"seasons":[{"season_number":0},{"season_number":1},{"season_number":1},{"season_number":2},{"season_number":3}]}`)
 	if err := queueTMDBRelatedDetails(ctx, tx, scope, body); err != nil {
 		tx.Rollback(ctx)
 		t.Fatal(err)
@@ -354,12 +359,20 @@ func TestTMDBTVDetailsQueueMissingSeasonsOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	var queued int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_authoritative_fetch_queue WHERE entity_kind='season' AND tmdb_id=1396`).Scan(&queued); err != nil || queued != 3 {
-		t.Fatalf("season work=%d err=%v", queued, err)
+	var pop float64
+	if err := pool.QueryRow(ctx, `SELECT count(*), COALESCE(min(show_popularity),0) FROM catalog.tmdb_authoritative_fetch_queue WHERE entity_kind='season' AND tmdb_id=1396`).Scan(&queued, &pop); err != nil || queued != 3 {
+		t.Fatalf("season work=%d pop=%v err=%v", queued, pop, err)
+	}
+	if pop != 901.5 {
+		t.Fatalf("expected show_popularity=901.5, got %v", pop)
+	}
+	var s1Queued int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_authoritative_fetch_queue WHERE entity_kind='season' AND tmdb_id=1396 AND season_number=1`).Scan(&s1Queued); err != nil || s1Queued != 0 {
+		t.Fatalf("already-stored season 1 should not be queued, got %d err=%v", s1Queued, err)
 	}
 }
 
-func TestTMDBSeasonSchedulesOnlyMissingEpisodeAndPeopleGaps(t *testing.T) {
+func TestTMDBSeasonDoesNotFloodEpisodesAndCapsCastProfiles(t *testing.T) {
 	pool := startTempPG(t)
 	ctx := context.Background()
 	if err := migrate(ctx, pool); err != nil {
@@ -377,7 +390,18 @@ func TestTMDBSeasonSchedulesOnlyMissingEpisodeAndPeopleGaps(t *testing.T) {
 		}
 		fmt.Fprintf(&guests, `{"id":%d,"name":"Guest"}`, 5000+i)
 	}
-	body := []byte(fmt.Sprintf(`{"id":555,"season_number":1,"episodes":[{"id":11,"season_number":1,"episode_number":1,"still_path":"/ready.jpg","guest_stars":[{"id":77,"name":"A"}]},{"id":12,"season_number":1,"episode_number":2,"still_path":null,"guest_stars":[{"id":77,"name":"A"},{"id":88,"name":"B"}]},{"id":13,"season_number":1,"episode_number":201,"still_path":null,"guest_stars":[%s]}]}`, guests.String()))
+	var cast strings.Builder
+	for i := 0; i < 15; i++ {
+		if i > 0 {
+			cast.WriteByte(',')
+		}
+		profile := "null"
+		if i == 0 {
+			profile = `"/already-has-profile.jpg"`
+		}
+		fmt.Fprintf(&cast, `{"id":%d,"name":"Actor %d","order":%d,"profile_path":%s}`, 9000+i, i, i, profile)
+	}
+	body := []byte(fmt.Sprintf(`{"id":555,"season_number":1,"episodes":[{"id":11,"season_number":1,"episode_number":1,"still_path":"/ready.jpg","guest_stars":[{"id":77,"name":"A"}]},{"id":12,"season_number":1,"episode_number":2,"still_path":null,"guest_stars":[{"id":77,"name":"A"},{"id":88,"name":"B"}]},{"id":13,"season_number":1,"episode_number":201,"still_path":null,"guest_stars":[%s]}],"credits":{"cast":[%s],"crew":[{"id":7001,"name":"Crew Member","profile_path":null}]}}`, guests.String(), cast.String()))
 	if err := queueTMDBRelatedDetails(ctx, tx, scope, body); err != nil {
 		tx.Rollback(ctx)
 		t.Fatal(err)
@@ -386,12 +410,135 @@ func TestTMDBSeasonSchedulesOnlyMissingEpisodeAndPeopleGaps(t *testing.T) {
 		t.Fatal(err)
 	}
 	var episodes, people int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FILTER(WHERE entity_kind='episode'),count(*) FILTER(WHERE entity_kind='person') FROM catalog.tmdb_authoritative_fetch_queue`).Scan(&episodes, &people); err != nil || episodes != 2 || people != 23 {
-		t.Fatalf("queued episode/person work=%d/%d err=%v", episodes, people, err)
+	if err := pool.QueryRow(ctx, `SELECT count(*) FILTER(WHERE entity_kind='episode'),count(*) FILTER(WHERE entity_kind='person') FROM catalog.tmdb_authoritative_fetch_queue`).Scan(&episodes, &people); err != nil {
+		t.Fatal(err)
 	}
-	var profiles int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog.tmdb_authoritative_fetch_queue WHERE scope_key='append_to_response=images'`).Scan(&profiles); err != nil || profiles != 25 {
-		t.Fatalf("image profile work=%d err=%v", profiles, err)
+	if episodes != 0 {
+		t.Fatalf("expected 0 auto-queued episode rows, got %d", episodes)
+	}
+	// Top 10 billed cast inspected; index 0 already has profile_path so 9 queued.
+	if people != 9 {
+		t.Fatalf("expected 9 queued top-billed cast rows (no crew/guests), got %d", people)
+	}
+}
+
+func TestTMDBFetchQueuePriorityClaimsSeasonsAndPopularityFirst(t *testing.T) {
+	pool := startTempPG(t)
+	ctx := context.Background()
+	if err := migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	// Insert older person and episode rows first, then newer season rows with different popularities.
+	if _, err := pool.Exec(ctx, `INSERT INTO catalog.tmdb_authoritative_fetch_queue(entity_kind,tmdb_id,season_number,episode_number,endpoint,locale,scope_key,due_at,show_popularity) VALUES
+('person',1,-1,-1,'person/1','en-US','append_to_response=images',now()-interval '10 days',999),
+('episode',1,1,1,'tv/1/season/1/episode/1','en-US','append_to_response=images',now()-interval '10 days',999),
+('season',100,1,-1,'tv/100/season/1','en-US','append_to_response=images',now()-interval '1 hour',50),
+('season',1399,2,-1,'tv/1399/season/2','en-US','append_to_response=images',now(),950)`); err != nil {
+		t.Fatal(err)
+	}
+	s := &server{pool: pool, log: discardLogger()}
+	first, err := s.claimNextTMDBAuthoritativeFetch(ctx)
+	if err != nil || first == nil {
+		t.Fatalf("first claim failed: item=%+v err=%v", first, err)
+	}
+	if first.kind != "season" || first.endpoint != "tv/1399/season/2" {
+		t.Fatalf("expected highest-popularity season first, got %+v", first)
+	}
+	second, err := s.claimNextTMDBAuthoritativeFetch(ctx)
+	if err != nil || second == nil {
+		t.Fatalf("second claim failed: item=%+v err=%v", second, err)
+	}
+	if second.kind != "season" || second.endpoint != "tv/100/season/1" {
+		t.Fatalf("expected remaining season second, got %+v", second)
+	}
+	third, err := s.claimNextTMDBAuthoritativeFetch(ctx)
+	if err != nil || third == nil {
+		t.Fatalf("third claim failed: item=%+v err=%v", third, err)
+	}
+	if third.kind != "person" {
+		t.Fatalf("expected person before episode, got %+v", third)
+	}
+	fourth, err := s.claimNextTMDBAuthoritativeFetch(ctx)
+	if err != nil || fourth == nil {
+		t.Fatalf("fourth claim failed: item=%+v err=%v", fourth, err)
+	}
+	if fourth.kind != "episode" {
+		t.Fatalf("expected episode last, got %+v", fourth)
+	}
+}
+
+func TestTMDBFetchQueueTransitionsMaxAttemptsToReview(t *testing.T) {
+	pool := startTempPG(t)
+	ctx := context.Background()
+	if err := migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO catalog.tmdb_authoritative_fetch_queue(entity_kind,tmdb_id,season_number,episode_number,endpoint,locale,scope_key,attempts)
+VALUES('season',1399,2,-1,'tv/1399/season/2','en-US','append_to_response=images',$1)`, maxTMDBFetchQueueAttempts-1); err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer upstream.Close()
+	t.Setenv("TMDB_CATALOGUE_SCHEDULING", "on")
+	t.Setenv("TMDB_CATALOGUE_RECONCILIATION", "on")
+	t.Setenv("TMDB_CATALOGUE_WRITES", "on")
+	s := &server{pool: pool, store: newPGStore(pool), tmdb: newTmdbClient("", upstream.URL, discardLogger(), pool), log: discardLogger()}
+	s.processTMDBAuthoritativeFetch(ctx)
+	var status string
+	var attempts int
+	if err := pool.QueryRow(ctx, `SELECT status,attempts FROM catalog.tmdb_authoritative_fetch_queue WHERE tmdb_id=1399 AND season_number=2`).Scan(&status, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if status != "review" || attempts != maxTMDBFetchQueueAttempts {
+		t.Fatalf("expected review after %d attempts, got status=%s attempts=%d", maxTMDBFetchQueueAttempts, status, attempts)
+	}
+}
+
+func TestTMDBMissingSeasonBackfillEnqueuesWithoutDuplicates(t *testing.T) {
+	pool := startTempPG(t)
+	ctx := context.Background()
+	if err := migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS catalog;
+DROP TABLE IF EXISTS catalog.titles;
+CREATE TABLE catalog.titles(kind text,tmdb_id int,title text,popularity real,tmdb_votes int,PRIMARY KEY(kind,tmdb_id));
+INSERT INTO catalog.titles(kind,tmdb_id,title,popularity,tmdb_votes) VALUES
+('tv',1399,'Game of Thrones',800,25000),
+('tv',1396,'Breaking Bad',900,19000),
+('tv',9999,'No Pop Show A',NULL,NULL),
+('tv',10000,'No Pop Show B',NULL,NULL);
+INSERT INTO catalog.tmdb_authoritative_records(entity_kind,tmdb_id,season_number,episode_number,endpoint,locale,scope_key,fetched_at,response_sha256,response) VALUES
+('tv',1399,-1,-1,'tv','en-US','append_to_response=external_ids%2Ccredits%2Ckeywords%2Cimages',now(),repeat('a',64),'{"id":1399,"seasons":[{"season_number":0},{"season_number":1},{"season_number":2},{"season_number":3}]}'::jsonb),
+('season',1399,1,-1,'tv/1399/season/1','en-US','',now(),repeat('b',64),'{"id":1,"season_number":1}'::jsonb),
+('tv',1396,-1,-1,'tv','en-US','append_to_response=external_ids%2Ccredits%2Ckeywords%2Cimages',now(),repeat('c',64),'{"id":1396,"seasons":[{"season_number":1},{"season_number":2}]}'::jsonb),
+('tv',9999,-1,-1,'tv','en-US','append_to_response=external_ids%2Ccredits%2Ckeywords%2Cimages',now(),repeat('d',64),'{"id":9999,"seasons":[{"season_number":1}]}'::jsonb),
+('tv',10000,-1,-1,'tv','en-US','append_to_response=external_ids%2Ccredits%2Ckeywords%2Cimages',now(),repeat('e',64),'{"id":10000,"seasons":[{"season_number":1}]}'::jsonb);`); err != nil {
+		t.Fatal(err)
+	}
+	s := &server{pool: pool, log: discardLogger()}
+	n, err := s.enqueueMissingTVSeasons(ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// GoT missing 0,2,3 (1 already stored with empty scope_key); BB missing 1,2; No Pop A & B missing 1 each => 7 total.
+	if n != 7 {
+		t.Fatalf("expected 7 missing seasons enqueued, got %d", n)
+	}
+	// Second run must enqueue 0 duplicates.
+	n2, err := s.enqueueMissingTVSeasons(ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n2 != 0 {
+		t.Fatalf("expected 0 duplicate seasons on second run, got %d", n2)
+	}
+	// Verify claim order puts Breaking Bad (pop 900) before Game of Thrones (pop 800) before NULL-pop shows.
+	first, err := s.claimNextTMDBAuthoritativeFetch(ctx)
+	if err != nil || first == nil || first.endpoint != "tv/1396/season/1" {
+		t.Fatalf("expected BB S1 first, got %+v err=%v", first, err)
 	}
 }
 

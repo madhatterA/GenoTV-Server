@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -896,120 +897,329 @@ FROM catalog.tmdb_authoritative_response_queue WHERE status='pending' ORDER BY r
 	return tx.Commit(ctx) == nil
 }
 
+const (
+	maxQueuedCastPerTitle       = 10
+	maxTMDBFetchQueueAttempts   = 5
+	missingSeasonQueueLowWater  = 1000
+	missingSeasonInsertCap      = 500
+	missingSeasonScanPageSize   = 100
+	missingSeasonMaxPagesPerRun = 10
+)
+
+type missingSeasonCursor struct {
+	popularity float64
+	votes      int
+	tmdbID     int64
+}
+
+type tmdbFetchQueueItem struct {
+	id       int64
+	kind     string
+	season   int
+	episode  int
+	endpoint string
+	locale   string
+	scopeKey string
+	token    string
+	attempts int
+}
+
 func queueTMDBRelatedDetails(ctx context.Context, tx pgx.Tx, scope tmdbAuthorityScope, body []byte) error {
 	var root struct {
-		Seasons []struct {
+		Popularity float64 `json:"popularity"`
+		Seasons    []struct {
 			Number int `json:"season_number"`
 		} `json:"seasons"`
-		Episodes []struct {
-			Number int     `json:"episode_number"`
-			Season int     `json:"season_number"`
-			Still  *string `json:"still_path"`
-			Guests []struct {
-				ID      int64   `json:"id"`
-				Profile *string `json:"profile_path"`
-			} `json:"guest_stars"`
-		} `json:"episodes"`
 		Credits struct {
 			Cast []struct {
 				ID      int64   `json:"id"`
+				Order   int     `json:"order"`
 				Profile *string `json:"profile_path"`
 			} `json:"cast"`
-			Crew []struct {
-				ID      int64   `json:"id"`
-				Profile *string `json:"profile_path"`
-			} `json:"crew"`
 		} `json:"credits"`
 	}
 	if err := json.Unmarshal(body, &root); err != nil {
 		return err
 	}
 	const imageProfile = "append_to_response=images"
-	queue := func(kind string, id int64, season, episode int, endpoint string) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO catalog.tmdb_authoritative_fetch_queue(entity_kind,tmdb_id,season_number,episode_number,endpoint,locale,scope_key) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, kind, id, season, episode, endpoint, scope.Locale, imageProfile); err != nil {
+	queue := func(kind string, id int64, season, episode int, endpoint string, showPop float64) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO catalog.tmdb_authoritative_fetch_queue(entity_kind,tmdb_id,season_number,episode_number,endpoint,locale,scope_key,show_popularity) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING`, kind, id, season, episode, endpoint, scope.Locale, imageProfile, showPop); err != nil {
 			return err
 		}
 		return nil
 	}
 	if scope.EntityKind == "tv" {
+		pop := root.Popularity
+		if pop < 0 {
+			pop = 0
+		}
+		// Queue regular seasons (>0) before specials (0) so main seasons always drain first.
+		regular := make([]int, 0, len(root.Seasons))
+		specials := make([]int, 0, 1)
+		seenSeason := map[int]bool{}
 		for _, season := range root.Seasons {
-			if season.Number < 0 {
+			if season.Number < 0 || seenSeason[season.Number] {
 				continue
 			}
-			endpoint := fmt.Sprintf("tv/%d/season/%d", scope.TMDBID, season.Number)
+			seenSeason[season.Number] = true
+			if season.Number == 0 {
+				specials = append(specials, season.Number)
+			} else {
+				regular = append(regular, season.Number)
+			}
+		}
+		sort.Ints(regular)
+		ordered := append(regular, specials...)
+		for _, seasonNum := range ordered {
+			endpoint := fmt.Sprintf("tv/%d/season/%d", scope.TMDBID, seasonNum)
 			var exists bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog.tmdb_authoritative_records WHERE entity_kind='season' AND tmdb_id=$1 AND season_number=$2 AND episode_number=-1 AND endpoint=$3 AND locale=$4 AND scope_key=$5)`, scope.TMDBID, season.Number, endpoint, scope.Locale, imageProfile).Scan(&exists); err != nil {
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog.tmdb_authoritative_records WHERE entity_kind='season' AND tmdb_id=$1 AND season_number=$2 AND episode_number=-1 AND endpoint=$3 AND locale=$4)`, scope.TMDBID, seasonNum, endpoint, scope.Locale).Scan(&exists); err != nil {
 				return err
 			}
 			if !exists {
-				if err := queue("season", scope.TMDBID, int(season.Number), -1, endpoint); err != nil {
+				if err := queue("season", scope.TMDBID, seasonNum, -1, endpoint, pop); err != nil {
 					return err
 				}
 			}
 		}
 	}
-	if scope.EntityKind == "season" {
-		for _, episode := range root.Episodes {
-			if episode.Number < 0 || (episode.Still != nil && *episode.Still != "") {
+	// Do NOT auto-enqueue individual episode endpoints from season responses:
+	// TMDB's season endpoint already returns still_path for episodes that have one.
+	// Only enqueue top-billed cast members missing a profile_path (no crew or guest stars).
+	if len(root.Credits.Cast) > 0 {
+		type castCandidate struct {
+			id      int64
+			order   int
+			idx     int
+			profile *string
+		}
+		cast := make([]castCandidate, 0, len(root.Credits.Cast))
+		for idx, person := range root.Credits.Cast {
+			cast = append(cast, castCandidate{id: person.ID, order: person.Order, idx: idx, profile: person.Profile})
+		}
+		sort.SliceStable(cast, func(i, j int) bool {
+			if cast[i].order != cast[j].order {
+				return cast[i].order < cast[j].order
+			}
+			return cast[i].idx < cast[j].idx
+		})
+		seen := map[int64]bool{}
+		checked := 0
+		for _, person := range cast {
+			if checked >= maxQueuedCastPerTitle {
+				break
+			}
+			if person.id <= 0 || seen[person.id] {
 				continue
 			}
-			season := episode.Season
-			if season < 0 {
-				season = scope.SeasonNumber
+			seen[person.id] = true
+			checked++
+			if person.profile != nil && *person.profile != "" {
+				continue
 			}
-			endpoint := fmt.Sprintf("tv/%d/season/%d/episode/%d", scope.TMDBID, season, episode.Number)
-			var hasStill bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog.tmdb_authoritative_records WHERE entity_kind='episode' AND tmdb_id=$1 AND season_number=$2 AND episode_number=$3 AND locale=$4 AND (NULLIF(response->>'still_path','') IS NOT NULL OR jsonb_array_length(COALESCE(response#>'{images,stills}','[]'::jsonb))>0))`, scope.TMDBID, season, episode.Number, scope.Locale).Scan(&hasStill); err != nil {
+			var hasProfile bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog.tmdb_artwork_paths WHERE entity_kind='person' AND tmdb_id=$1 AND role='profile' AND preferred) OR EXISTS(SELECT 1 FROM catalog.tmdb_authoritative_records WHERE entity_kind='person' AND tmdb_id=$1 AND NULLIF(response->>'profile_path','') IS NOT NULL)`, person.id).Scan(&hasProfile); err != nil {
 				return err
 			}
-			if !hasStill {
-				if err := queue("episode", scope.TMDBID, season, episode.Number, endpoint); err != nil {
+			if !hasProfile {
+				if err := queue("person", person.id, -1, -1, fmt.Sprintf("person/%d", person.id), 0); err != nil {
 					return err
 				}
-			}
-		}
-	}
-	people := []struct {
-		id   int64
-		path *string
-	}{}
-	for _, person := range root.Credits.Cast {
-		people = append(people, struct {
-			id   int64
-			path *string
-		}{person.ID, person.Profile})
-	}
-	for _, person := range root.Credits.Crew {
-		people = append(people, struct {
-			id   int64
-			path *string
-		}{person.ID, person.Profile})
-	}
-	for _, episode := range root.Episodes {
-		for _, person := range episode.Guests {
-			people = append(people, struct {
-				id   int64
-				path *string
-			}{person.ID, person.Profile})
-		}
-	}
-	seen := map[int64]bool{}
-	for _, person := range people {
-		if person.id <= 0 || seen[person.id] || (person.path != nil && *person.path != "") {
-			continue
-		}
-		seen[person.id] = true
-		var hasProfile bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog.tmdb_artwork_paths WHERE entity_kind='person' AND tmdb_id=$1 AND role='profile' AND preferred) OR EXISTS(SELECT 1 FROM catalog.tmdb_authoritative_records WHERE entity_kind='person' AND tmdb_id=$1 AND NULLIF(response->>'profile_path','') IS NOT NULL)`, person.id).Scan(&hasProfile); err != nil {
-			return err
-		}
-		if !hasProfile {
-			if err := queue("person", person.id, -1, -1, fmt.Sprintf("person/%d", person.id)); err != nil {
-				return err
 			}
 		}
 	}
 	return nil
+}
+
+// backfillMissingTVSeasons keeps the season fetch queue fed in popularity order
+// so TV shows with authoritative records missing season documents self-heal
+// without exploding the queue.
+func (s *server) backfillMissingTVSeasons(ctx context.Context) {
+	if !s.tmdbCatalogueEnabled() || s.pool == nil {
+		return
+	}
+	if _, err := s.enqueueMissingTVSeasons(ctx, missingSeasonInsertCap); err != nil && s.log != nil {
+		s.log.Warn("missing season backfill failed", "err", err)
+	}
+}
+
+func (s *server) enqueueMissingTVSeasons(ctx context.Context, insertCap int) (int, error) {
+	if s.pool == nil || insertCap <= 0 {
+		return 0, nil
+	}
+	var ready bool
+	if err := s.pool.QueryRow(ctx, `SELECT to_regclass('catalog.titles') IS NOT NULL
+		AND to_regclass('catalog.tmdb_authoritative_records') IS NOT NULL
+		AND to_regclass('catalog.tmdb_authoritative_fetch_queue') IS NOT NULL`).Scan(&ready); err != nil || !ready {
+		return 0, err
+	}
+	var pendingSeasons int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM (
+		SELECT 1 FROM catalog.tmdb_authoritative_fetch_queue
+		WHERE status = 'pending' AND entity_kind = 'season'
+		LIMIT $1
+	) p`, missingSeasonQueueLowWater).Scan(&pendingSeasons); err != nil {
+		return 0, err
+	}
+	if pendingSeasons >= missingSeasonQueueLowWater {
+		return 0, nil
+	}
+
+	s.seasonBackfillMu.Lock()
+	defer s.seasonBackfillMu.Unlock()
+
+	type showRow struct {
+		tmdbID      int64
+		pop         float64
+		cursorPop   float64
+		cursorVotes int
+		seasons     json.RawMessage
+	}
+	const imageProfile = "append_to_response=images"
+	totalInserted := 0
+	for page := 0; page < missingSeasonMaxPagesPerRun && totalInserted < insertCap; page++ {
+		var (
+			rows pgx.Rows
+			err  error
+		)
+		if s.seasonBackfillCursor == nil {
+			rows, err = s.pool.Query(ctx, `SELECT t.tmdb_id,
+				COALESCE(t.popularity, 0)::double precision AS pop,
+				COALESCE(t.popularity, -1)::double precision AS cursor_pop,
+				COALESCE(t.tmdb_votes, -1) AS cursor_votes,
+				r.response->'seasons' AS seasons
+			FROM catalog.titles t
+			JOIN catalog.tmdb_authoritative_records r
+			  ON r.entity_kind = 'tv'
+			 AND r.tmdb_id = t.tmdb_id
+			 AND r.season_number = -1
+			 AND r.episode_number = -1
+			 AND r.endpoint = 'tv'
+			 AND r.locale = 'en-US'
+			WHERE t.kind = 'tv'
+			  AND jsonb_typeof(r.response->'seasons') = 'array'
+			  AND jsonb_array_length(r.response->'seasons') > 0
+			ORDER BY COALESCE(t.popularity, -1)::double precision DESC, COALESCE(t.tmdb_votes, -1) DESC, t.tmdb_id
+			LIMIT $1`, missingSeasonScanPageSize)
+		} else {
+			cur := s.seasonBackfillCursor
+			rows, err = s.pool.Query(ctx, `SELECT t.tmdb_id,
+				COALESCE(t.popularity, 0)::double precision AS pop,
+				COALESCE(t.popularity, -1)::double precision AS cursor_pop,
+				COALESCE(t.tmdb_votes, -1) AS cursor_votes,
+				r.response->'seasons' AS seasons
+			FROM catalog.titles t
+			JOIN catalog.tmdb_authoritative_records r
+			  ON r.entity_kind = 'tv'
+			 AND r.tmdb_id = t.tmdb_id
+			 AND r.season_number = -1
+			 AND r.episode_number = -1
+			 AND r.endpoint = 'tv'
+			 AND r.locale = 'en-US'
+			WHERE t.kind = 'tv'
+			  AND (
+			    COALESCE(t.popularity, -1)::double precision < $1
+			    OR (COALESCE(t.popularity, -1)::double precision = $1 AND COALESCE(t.tmdb_votes, -1) < $2)
+			    OR (COALESCE(t.popularity, -1)::double precision = $1 AND COALESCE(t.tmdb_votes, -1) = $2 AND t.tmdb_id > $3)
+			  )
+			  AND jsonb_typeof(r.response->'seasons') = 'array'
+			  AND jsonb_array_length(r.response->'seasons') > 0
+			ORDER BY COALESCE(t.popularity, -1)::double precision DESC, COALESCE(t.tmdb_votes, -1) DESC, t.tmdb_id
+			LIMIT $4`, cur.popularity, cur.votes, cur.tmdbID, missingSeasonScanPageSize)
+		}
+		if err != nil {
+			return totalInserted, err
+		}
+		shows := make([]showRow, 0, missingSeasonScanPageSize)
+		for rows.Next() {
+			var sr showRow
+			if scanErr := rows.Scan(&sr.tmdbID, &sr.pop, &sr.cursorPop, &sr.cursorVotes, &sr.seasons); scanErr != nil {
+				rows.Close()
+				return totalInserted, scanErr
+			}
+			shows = append(shows, sr)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return totalInserted, err
+		}
+		rows.Close()
+
+		if len(shows) == 0 {
+			s.seasonBackfillCursor = nil
+			break
+		}
+		for _, show := range shows {
+			var seasonList []struct {
+				Number *int `json:"season_number"`
+			}
+			if err := json.Unmarshal(show.seasons, &seasonList); err != nil {
+				s.seasonBackfillCursor = &missingSeasonCursor{popularity: show.cursorPop, votes: show.cursorVotes, tmdbID: show.tmdbID}
+				continue
+			}
+			regular := make([]int, 0, len(seasonList))
+			specials := make([]int, 0, 1)
+			seen := map[int]bool{}
+			for _, se := range seasonList {
+				if se.Number == nil || *se.Number < 0 || *se.Number > 10000 || seen[*se.Number] {
+					continue
+				}
+				seen[*se.Number] = true
+				if *se.Number == 0 {
+					specials = append(specials, *se.Number)
+				} else {
+					regular = append(regular, *se.Number)
+				}
+			}
+			sort.Ints(regular)
+			ordered := append(regular, specials...)
+			if len(ordered) > 0 {
+				var inserted int
+				err := s.pool.QueryRow(ctx, `WITH wanted AS (
+					SELECT num, ord
+					FROM unnest($2::int[]) WITH ORDINALITY AS u(num, ord)
+				), missing AS (
+					SELECT w.num, w.ord
+					FROM wanted w
+					WHERE NOT EXISTS (
+						SELECT 1 FROM catalog.tmdb_authoritative_records sr
+						WHERE sr.entity_kind = 'season'
+						  AND sr.tmdb_id = $1
+						  AND sr.season_number = w.num
+						  AND sr.episode_number = -1
+						  AND sr.endpoint = 'tv/' || $1::text || '/season/' || w.num::text
+						  AND sr.locale = 'en-US'
+					)
+					ORDER BY w.ord
+				), ins AS (
+					INSERT INTO catalog.tmdb_authoritative_fetch_queue(
+						entity_kind, tmdb_id, season_number, episode_number, endpoint, locale, scope_key, show_popularity
+					)
+					SELECT 'season', $1, m.num, -1, 'tv/' || $1::text || '/season/' || m.num::text, 'en-US', $3, $4
+					FROM missing m
+					ON CONFLICT DO NOTHING
+					RETURNING 1
+				)
+				SELECT count(*) FROM ins`, show.tmdbID, ordered, imageProfile, show.pop).Scan(&inserted)
+				if err != nil {
+					return totalInserted, err
+				}
+				totalInserted += inserted
+			}
+			s.seasonBackfillCursor = &missingSeasonCursor{popularity: show.cursorPop, votes: show.cursorVotes, tmdbID: show.tmdbID}
+			if totalInserted >= insertCap {
+				break
+			}
+		}
+		if len(shows) < missingSeasonScanPageSize && totalInserted < insertCap {
+			s.seasonBackfillCursor = nil
+			break
+		}
+	}
+	if totalInserted > 0 && s.log != nil {
+		s.log.Info("missing tv seasons queued", "inserted", totalInserted)
+	}
+	return totalInserted, nil
 }
 
 func enqueueTMDBIdentityResolution(ctx context.Context, tx pgx.Tx, imdb string, claimKind string, claimID int64, ownerKind string, ownerID int64, at time.Time, hash string) error {
@@ -1256,6 +1466,52 @@ func (s *server) applyTMDBIdentityResolution(ctx context.Context, queueID int64,
 	}
 }
 
+func (s *server) claimNextTMDBAuthoritativeFetch(ctx context.Context) (*tmdbFetchQueueItem, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	// Transition expired leases that already hit the max attempt cap straight to review.
+	if _, err := tx.Exec(ctx, `UPDATE catalog.tmdb_authoritative_fetch_queue
+SET status='review',lease_token=NULL,lease_expires=NULL,last_error=COALESCE(NULLIF(last_error,''),'exceeded max fetch attempts')
+WHERE status='processing' AND lease_expires<now() AND attempts>=$1`, maxTMDBFetchQueueAttempts); err != nil {
+		return nil, err
+	}
+	var item tmdbFetchQueueItem
+	err = tx.QueryRow(ctx, `SELECT work_id,entity_kind,season_number,episode_number,endpoint,locale,scope_key
+FROM catalog.tmdb_authoritative_fetch_queue
+WHERE status='processing' AND lease_expires<now()
+ORDER BY lease_expires LIMIT 1 FOR UPDATE SKIP LOCKED`).Scan(
+		&item.id, &item.kind, &item.season, &item.episode, &item.endpoint, &item.locale, &item.scopeKey)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = tx.QueryRow(ctx, `SELECT work_id,entity_kind,season_number,episode_number,endpoint,locale,scope_key
+FROM catalog.tmdb_authoritative_fetch_queue
+WHERE status='pending' AND due_at<=now()
+ORDER BY (CASE entity_kind WHEN 'season' THEN 0 WHEN 'tv' THEN 1 WHEN 'movie' THEN 2 WHEN 'person' THEN 3 ELSE 4 END),
+         show_popularity DESC,
+         due_at,
+         work_id
+LIMIT 1 FOR UPDATE SKIP LOCKED`).Scan(
+			&item.id, &item.kind, &item.season, &item.episode, &item.endpoint, &item.locale, &item.scopeKey)
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.QueryRow(ctx, `UPDATE catalog.tmdb_authoritative_fetch_queue
+SET status='processing',attempts=attempts+1,lease_token=md5(random()::text||clock_timestamp()::text),lease_expires=now()+interval '2 minutes'
+WHERE work_id=$1 RETURNING lease_token,attempts`, item.id).Scan(&item.token, &item.attempts); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
 // processTMDBAuthoritativeFetch admits one related detail request per tick.
 // It shares the same limiter/cooldown and applies the response directly into
 // catalog.tmdb_authoritative_records without duplicating into public.responses.
@@ -1263,30 +1519,11 @@ func (s *server) processTMDBAuthoritativeFetch(ctx context.Context) {
 	if !s.tmdbCatalogueEnabled() || s.pool == nil {
 		return
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
+	item, err := s.claimNextTMDBAuthoritativeFetch(ctx)
+	if err != nil || item == nil {
 		return
 	}
-	var id int64
-	var path, locale, token, kind, scopeKey string
-	var season, episode int
-	err = tx.QueryRow(ctx, `SELECT work_id,entity_kind,season_number,episode_number,endpoint,locale,scope_key FROM catalog.tmdb_authoritative_fetch_queue
-WHERE (status='pending' AND due_at<=now()) OR (status='processing' AND lease_expires<now()) ORDER BY due_at,work_id LIMIT 1 FOR UPDATE SKIP LOCKED`).Scan(&id, &kind, &season, &episode, &path, &locale, &scopeKey)
-	if err == pgx.ErrNoRows {
-		_ = tx.Rollback(ctx)
-		return
-	}
-	if err != nil {
-		_ = tx.Rollback(ctx)
-		return
-	}
-	if err := tx.QueryRow(ctx, `UPDATE catalog.tmdb_authoritative_fetch_queue SET status='processing',attempts=attempts+1,lease_token=md5(random()::text||clock_timestamp()::text),lease_expires=now()+interval '2 minutes' WHERE work_id=$1 RETURNING lease_token`, id).Scan(&token); err != nil {
-		_ = tx.Rollback(ctx)
-		return
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return
-	}
+	id, path, locale, token, kind, scopeKey := item.id, item.endpoint, item.locale, item.token, item.kind, item.scopeKey
 	q := url.Values{"language": {locale}}
 	if scopeKey == "append_to_response=images" {
 		q.Set("append_to_response", "images")
@@ -1348,7 +1585,15 @@ WHERE (status='pending' AND due_at<=now()) OR (status='processing' AND lease_exp
 	}
 	delay := "0 seconds"
 	if status == "pending" {
-		delay = "1 minute"
+		if item.attempts >= maxTMDBFetchQueueAttempts {
+			status = "review"
+		} else {
+			mins := 1 << (item.attempts - 1)
+			if mins > 30 {
+				mins = 30
+			}
+			delay = fmt.Sprintf("%d minutes", mins)
+		}
 	}
 	_, _ = s.pool.Exec(ctx, `UPDATE catalog.tmdb_authoritative_fetch_queue SET status=$2,due_at=now()+$3::interval,last_error=NULLIF($4,''),lease_token=NULL,lease_expires=NULL WHERE work_id=$1 AND status='processing' AND lease_token=$5`, id, status, delay, lastError, token)
 }

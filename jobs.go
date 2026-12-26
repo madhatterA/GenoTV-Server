@@ -36,6 +36,7 @@ func (s *server) runJobs(ctx context.Context) {
 	tick(ctx, time.Second, s.processTMDBCatalogueBatch)
 	tick(ctx, time.Second, s.processTMDBAuthoritativeResponse)
 	tick(ctx, time.Second, s.processTMDBAuthoritativeFetch)
+	tick(ctx, 30*time.Second, s.backfillMissingTVSeasons)
 	tick(ctx, time.Second, s.processTMDBIdentityResolution)
 	tick(ctx, 10*time.Minute, func(ctx context.Context) {
 		s.refreshStale(ctx)
@@ -45,6 +46,7 @@ func (s *server) runJobs(ctx context.Context) {
 	tick(ctx, 12*time.Hour, s.refreshTrending)
 	tickAt(ctx, 3, s.pruneNow)      // daily 03:00 UTC
 	tickAt(ctx, 9, s.importRatings) // daily 09:00 UTC
+	go s.backfillMissingTVSeasons(ctx)
 	go s.seedIfNeeded(ctx)
 }
 
